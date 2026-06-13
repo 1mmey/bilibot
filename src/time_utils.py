@@ -17,3 +17,8 @@ def format_china_timestamp(value: Any) -> str:
         return datetime.fromtimestamp(int(value), tz=CHINA_TZ).strftime(DISPLAY_TIME_FORMAT)
     except Exception:
         return str(value)
+
+
+def format_china_datetime(timestamp: float, datefmt: str | None = None) -> str:
+    date_format = datefmt or DISPLAY_TIME_FORMAT
+    return datetime.fromtimestamp(timestamp, tz=CHINA_TZ).strftime(date_format)

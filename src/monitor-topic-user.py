@@ -15,7 +15,7 @@ from bili_client import BiliTopicClient
 from credential_manager import CredentialManager
 from notifier import OneBotNotifier
 from screenshot_dynamic import capture_comment_screenshot, first_credential_file, screenshot_path_for_event
-from time_utils import format_china_timestamp, now_china_time
+from time_utils import format_china_datetime, format_china_timestamp, now_china_time
 
 
 logger = logging.getLogger(__name__)
@@ -309,16 +309,28 @@ def setup_logging() -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_level_name = str(getattr(config, "LOG_LEVEL", "INFO")).upper()
     log_level = getattr(logging, log_level_name, logging.INFO)
-    logging.basicConfig(
-        level=log_level,
-        format="%(asctime)s - [%(levelname)s] %(name)s - %(message)s",
+
+    formatter = ChinaTimeFormatter(
+        "%(asctime)s - [%(levelname)s] %(name)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[
-            logging.FileHandler(log_file, encoding="utf-8"),
-            logging.StreamHandler(),
-        ],
-        force=True,
     )
+    handlers: list[logging.Handler] = [
+        logging.FileHandler(log_file, encoding="utf-8"),
+        logging.StreamHandler(),
+    ]
+    for handler in handlers:
+        handler.setFormatter(formatter)
+
+    root_logger = logging.getLogger()
+    root_logger.handlers.clear()
+    root_logger.setLevel(log_level)
+    for handler in handlers:
+        root_logger.addHandler(handler)
+
+
+class ChinaTimeFormatter(logging.Formatter):
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        return format_china_datetime(record.created, datefmt)
 
 
 def extract_dynamic_context(dyn_item: dict[str, Any]) -> dict[str, Any]:
