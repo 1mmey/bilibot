@@ -1,343 +1,455 @@
-"""
-B站话题动态监控脚本 - 监控指定用户在话题下的互动行为
-支持多目标用户监控、日志记录、双账号轮询、Gotify推送
-"""
+from __future__ import annotations
+
 import asyncio
-import json
+import hashlib
 import logging
 import time
+from datetime import datetime
 from pathlib import Path
-from bilibili_api import Credential, dynamic, comment
-from bilibili_api.utils.network import Api
+from typing import Any
+
 from bilibili_api.exceptions import ResponseCodeException
 
-try:
-    from config import *
-except ImportError:
-    # 兼容直接运行
-    TOPIC_ID = 66066
-    TARGET_UIDS = [266679392]
-    CHECK_INTERVAL = 60
-    REQUEST_DELAY = 2
-    DYNAMIC_LIMIT = 20
-    USE_MULTI_CREDENTIAL = True
-    LOG_FILE = "../logs/monitor_log.txt"
-    CREDENTIALS_DIR = "../credentials"
-    ENABLE_GOTIFY = False
-    GOTIFY_URL = "http://localhost:8008"
-    GOTIFY_TOKEN = ""
-    GOTIFY_PRIORITY = 5
+import config
+from activity_archive import ActivityArchive
+from bili_client import BiliTopicClient
+from credential_manager import CredentialManager
+from notifier import OneBotNotifier
+from screenshot_dynamic import capture_comment_screenshot, first_credential_file, screenshot_path_for_event
 
-# 配置日志
-Path(LOG_FILE).parent.mkdir(exist_ok=True)
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - [%(levelname)s] %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S',
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding='utf-8'),
-        logging.StreamHandler()
-    ]
-)
+
 logger = logging.getLogger(__name__)
 
-class CredentialManager:
-    """凭据管理器 - 支持多账号轮询"""
-    def __init__(self, creds_dir: str):
-        self.creds_dir = Path(creds_dir)
-        self.credentials = []
-        self.current_index = 0
-        self.load_all_credentials()
+EVENT_LABELS = {
+    "publish": "发布话题动态",
+    "like": "点赞",
+    "repost": "转发",
+    "comment": "评论",
+}
 
-    def load_all_credentials(self):
-        """加载所有凭据文件"""
-        if not self.creds_dir.exists():
-            raise FileNotFoundError(f"凭据目录不存在: {self.creds_dir}")
 
-        json_files = sorted(self.creds_dir.glob("*.json"))
-        if not json_files:
-            raise FileNotFoundError(f"凭据目录为空: {self.creds_dir}")
+class TopicUserMonitor:
+    def __init__(self):
+        self.topic_id = int(config.TOPIC_ID)
+        self.target_uids = [int(uid) for uid in config.TARGET_UIDS]
+        self.check_interval = int(config.CHECK_INTERVAL)
+        self.request_delay = float(config.REQUEST_DELAY)
+        self.dynamic_limit = int(config.DYNAMIC_LIMIT)
+        self.max_reaction_pages = int(getattr(config, "MAX_REACTION_PAGES", 3))
+        self.max_comment_pages = int(getattr(config, "MAX_COMMENT_PAGES", 1))
 
-        for cred_file in json_files:
+        self.cred_manager = CredentialManager(
+            config.CREDENTIALS_DIR,
+            use_multi_credential=bool(config.USE_MULTI_CREDENTIAL),
+        )
+        self.client = BiliTopicClient()
+        self.archive = ActivityArchive(config.ACTIVITY_ARCHIVE_FILE)
+        self.seen_event_ids = self.archive.load_event_ids()
+        self.notifier = OneBotNotifier(
+            enabled=bool(config.ENABLE_ONEBOT),
+            http_url=str(config.ONEBOT_HTTP_URL),
+            target_type=str(config.ONEBOT_TARGET_TYPE),
+            target_id=int(config.ONEBOT_TARGET_ID),
+            access_token=str(getattr(config, "ONEBOT_ACCESS_TOKEN", "")),
+        )
+        self.comment_screenshot_enabled = bool(getattr(config, "ENABLE_COMMENT_SCREENSHOT", True))
+
+        self.total_checks = 0
+        self.total_found = 0
+
+    async def run_forever(self) -> None:
+        self._log_startup()
+        while True:
             try:
-                data = json.loads(cred_file.read_text(encoding="utf-8"))
-                cookies = data.get("cookies", {})
-                cred = Credential(
-                    sessdata=cookies.get("SESSDATA") or data.get("sessdata"),
-                    bili_jct=cookies.get("bili_jct") or data.get("bili_jct"),
-                    buvid3=cookies.get("buvid3") or data.get("buvid3"),
-                    dedeuserid=cookies.get("DedeUserID") or data.get("dedeuserid"),
-                    ac_time_value=cookies.get("ac_time_value") or data.get("ac_time_value"),
-                )
-                self.credentials.append({"file": cred_file.name, "cred": cred, "use_count": 0})
-                logger.info(f"已加载凭据: {cred_file.name}")
-            except Exception as e:
-                logger.warning(f"加载凭据失败 {cred_file.name}: {e}")
+                await self.run_once()
+            except ResponseCodeException as exc:
+                logger.error("API 错误: %s", exc)
+                if "412" in str(exc):
+                    warning = f"[B站监控] 风控警告\n触发 412 错误，暂停 5 分钟。\n错误: {exc}"
+                    logger.warning("触发 412 风控，暂停 5 分钟")
+                    await self.notifier.send(warning)
+                    await asyncio.sleep(300)
+            except Exception as exc:
+                logger.error("未预期错误: %s", exc, exc_info=True)
 
-        if not self.credentials:
-            raise RuntimeError("没有有效的凭据文件")
+            logger.debug("等待 %s 秒后开始下一轮", self.check_interval)
+            await asyncio.sleep(self.check_interval)
 
-    def get_credential(self):
-        """获取下一个凭据（轮询）"""
-        if not USE_MULTI_CREDENTIAL or len(self.credentials) == 1:
-            cred_info = self.credentials[0]
-        else:
-            cred_info = self.credentials[self.current_index]
-            self.current_index = (self.current_index + 1) % len(self.credentials)
+    async def run_once(self) -> None:
+        self.total_checks += 1
+        check_start = time.time()
+        logger.info("【第 %s 轮检查】开始", self.total_checks)
 
-        cred_info["use_count"] += 1
-        return cred_info["cred"], cred_info["file"]
+        dynamics = await self.client.get_topic_latest_dynamics(self.topic_id, self.dynamic_limit)
+        await asyncio.sleep(self.request_delay)
 
-    def get_stats(self):
-        """获取使用统计"""
-        return [(c["file"], c["use_count"]) for c in self.credentials]
+        if not dynamics:
+            logger.warning("本轮未获取到动态，跳过深度检查")
+            return
 
-async def send_gotify(title: str, message: str, priority: int = GOTIFY_PRIORITY):
-    """发送Gotify通知"""
-    if not ENABLE_GOTIFY or not GOTIFY_TOKEN:
-        return
+        logger.info("本轮候选动态 ID: %s", ", ".join(_dynamic_id(item) for item in dynamics[:10]))
 
-    try:
-        import aiohttp
-        data = {
-            "title": title,
-            "message": message,
-            "priority": priority
-        }
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{GOTIFY_URL}/message",
-                params={"token": GOTIFY_TOKEN},
-                json=data,
-                timeout=aiohttp.ClientTimeout(total=5)
-            ) as resp:
-                if resp.status != 200:
-                    logger.warning(f"Gotify推送失败: {resp.status}")
-    except Exception as e:
-        logger.warning(f"Gotify推送异常: {e}")
+        new_count = 0
+        for index, dyn_item in enumerate(dynamics, start=1):
+            try:
+                new_count += await self._check_dynamic(index, len(dynamics), dyn_item)
+            except ResponseCodeException:
+                raise
+            except Exception as exc:
+                logger.warning("动态检查失败: index=%s error=%s", index, exc, exc_info=True)
 
-async def get_topic_latest_dynamics(topic_id: int, limit: int = 10):
-    """获取话题最新动态列表"""
-    start_time = time.time()
-    api_data = {
-        "url": "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/topic",
-        "method": "GET",
-        "verify": False,
-    }
-    params = {
-        "topic_id": topic_id,
-        "sort_by": "3",  # 最新
-        "page_size": limit,
-        "features": "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard"
-    }
-    result = await Api(**api_data).update_params(**params).result
-    items = result.get("topic_card_list", {}).get("items", [])
-    dynamics = [item["dynamic_card_item"] for item in items]
-    elapsed = time.time() - start_time
-    logger.debug(f"获取动态列表: {len(dynamics)}条, 耗时: {elapsed:.2f}s")
-    return dynamics
-
-async def check_user_in_reactions(dyn_id: str, target_uids: list, credential: Credential, cred_name: str):
-    """检查目标用户是否在动态互动列表中（点赞/转发）"""
-    start_time = time.time()
-    dyn = dynamic.Dynamic(int(dyn_id), credential=credential)
-    target_uids_str = [str(uid) for uid in target_uids]
-
-    try:
-        results = {uid: {"liked": False, "reposted": False} for uid in target_uids}
-        offset = ""
-        pages_fetched = 0
-
-        # 最多查3页
-        for page in range(3):
-            reaction_data = await dyn.get_reaction(offset=offset)
-            items = reaction_data.get("items", [])
-            pages_fetched += 1
-
-            for item in items:
-                mid = str(item.get("mid"))
-                if mid in target_uids_str:
-                    action = item.get("action")
-                    uid = int(mid)
-                    if action == "赞了":
-                        results[uid]["liked"] = True
-                    elif action == "转发了":
-                        results[uid]["reposted"] = True
-
-            # 检查是否所有目标都找到了
-            found_all = all(
-                results[uid]["liked"] or results[uid]["reposted"]
-                for uid in target_uids
-            )
-
-            if found_all or not reaction_data.get("has_more"):
-                break
-
-            offset = reaction_data.get("offset", "")
-            await asyncio.sleep(1)
-
-        elapsed = time.time() - start_time
-        logger.debug(f"检查互动 (dyn:{dyn_id[:8]}.., cred:{cred_name}): {pages_fetched}页, 耗时: {elapsed:.2f}s")
-        return results
-    except Exception as e:
-        logger.warning(f"获取互动失败 (dyn:{dyn_id[:8]}.., cred:{cred_name}): {e}")
-        return {uid: {"liked": False, "reposted": False} for uid in target_uids}
-
-async def check_user_in_comments(dyn_id: str, target_uids: list, credential: Credential, cred_name: str):
-    """检查目标用户是否评论了动态"""
-    start_time = time.time()
-    try:
-        dyn = dynamic.Dynamic(int(dyn_id), credential=credential)
-
-        # 获取动态详情以确定正确的评论类型
-        info = await dyn.get_info()
-        basic = info.get("item", {}).get("basic", {})
-        rid_str = basic.get("rid_str")
-        comment_type = basic.get("comment_type")
-
-        if not rid_str or not comment_type:
-            return {}
-
-        # 使用动态本身的 comment_type，而不是固定的 DYNAMIC(17)
-        comments_data = await comment.get_comments(
-            oid=int(rid_str),
-            type_=comment.CommentResourceType(comment_type),
-            page_index=1,
-            credential=credential
+        elapsed = time.time() - check_start
+        cred_usage = ", ".join(f"{name}:{count}" for name, count in self.cred_manager.get_stats())
+        logger.info(
+            "【第 %s 轮检查】结束 | 新活动=%s | 候选动态=%s | 耗时=%.1fs | 累计活动=%s | 历史缓存=%s | 账号使用=[%s]",
+            self.total_checks,
+            new_count,
+            len(dynamics),
+            elapsed,
+            self.total_found,
+            len(self.seen_event_ids),
+            cred_usage,
         )
 
-        replies = comments_data.get("replies") or []
-        results = {}
+    async def _check_dynamic(self, index: int, total: int, dyn_item: dict[str, Any]) -> int:
+        context = extract_dynamic_context(dyn_item)
+        dyn_id = context["dynamic_id"]
+        if not dyn_id:
+            logger.info("跳过缺少动态 ID 的候选项: index=%s/%s", index, total)
+            return 0
 
-        for reply in replies:
-            mid = reply.get("mid")
-            if mid in target_uids:
-                content = reply.get("content", {}).get("message", "")
-                results[mid] = content
+        logger.info(
+            "检查动态 %s/%s | dyn=%s | author=%s(%s) | pub=%s | stat=%s | text=%s",
+            index,
+            total,
+            _short_dyn_id(dyn_id),
+            context["author_name"],
+            context["author_mid"],
+            context["pub_time"] or context["pub_ts"],
+            context["stat_summary"],
+            _clip(context["text"], 80),
+        )
 
-        elapsed = time.time() - start_time
-        logger.debug(f"检查评论 (dyn:{dyn_id[:8]}.., cred:{cred_name}): {len(replies)}条, 耗时: {elapsed:.2f}s")
-        return results
-    except Exception as e:
-        logger.warning(f"获取评论失败 (dyn:{dyn_id[:8]}.., cred:{cred_name}): {e}")
-        return {}
+        new_count = 0
 
-async def monitor_topic():
-    """主监控循环"""
-    cred_manager = CredentialManager(CREDENTIALS_DIR)
-    seen_interactions = set()
-    total_checks = 0
-    total_found = 0
+        for event in self._build_publish_events(context):
+            if await self._handle_event(event):
+                new_count += 1
 
-    logger.info("=" * 60)
-    logger.info("监控启动")
-    logger.info(f"话题ID: {TOPIC_ID}")
-    logger.info(f"目标用户UID: {TARGET_UIDS}")
-    logger.info(f"检查间隔: {CHECK_INTERVAL}秒")
-    logger.info(f"请求延迟: {REQUEST_DELAY}秒")
-    logger.info(f"凭据数量: {len(cred_manager.credentials)}")
-    logger.info(f"多账号轮询: {'启用' if USE_MULTI_CREDENTIAL and len(cred_manager.credentials) > 1 else '禁用'}")
-    logger.info(f"Gotify推送: {'启用' if ENABLE_GOTIFY else '禁用'}")
-    logger.info("=" * 60)
+        credential, cred_name = self.cred_manager.get_credential()
+        reaction_events, reaction_stats = await self.client.find_target_reactions(
+            dyn_id=dyn_id,
+            target_uids=self.target_uids,
+            credential=credential,
+            cred_name=cred_name,
+            max_pages=self.max_reaction_pages,
+            page_delay=self.request_delay,
+        )
+        logger.debug("互动检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), reaction_stats)
+        await asyncio.sleep(self.request_delay)
 
-    while True:
+        for reaction_event in reaction_events:
+            event = self._build_reaction_event(context, reaction_event)
+            if await self._handle_event(event):
+                new_count += 1
+
+        credential, cred_name = self.cred_manager.get_credential()
+        comment_events, comment_stats = await self.client.find_target_comments(
+            dyn_id=dyn_id,
+            target_uids=self.target_uids,
+            credential=credential,
+            cred_name=cred_name,
+            max_pages=self.max_comment_pages,
+            page_delay=self.request_delay,
+        )
+        logger.debug("评论检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), comment_stats)
+        await asyncio.sleep(self.request_delay)
+
+        for comment_event in comment_events:
+            event = self._build_comment_event(context, comment_event)
+            if await self._handle_event(event):
+                new_count += 1
+
+        if new_count:
+            logger.info("动态命中新活动: dyn=%s count=%s", _short_dyn_id(dyn_id), new_count)
+        return new_count
+
+    def _build_publish_events(self, context: dict[str, Any]) -> list[dict[str, Any]]:
+        author_mid = str(context["author_mid"])
+        events = []
+        for uid in self.target_uids:
+            if author_mid != str(uid):
+                continue
+
+            detected_at = now_iso()
+            events.append(
+                {
+                    **base_event(context, self.topic_id, detected_at),
+                    "event_id": f"topic:{self.topic_id}:dynamic:{context['dynamic_id']}:uid:{uid}:publish",
+                    "event_type": "publish",
+                    "target_uid": uid,
+                    "target_name": context["author_name"],
+                    "activity_time": context["pub_time"] or _format_pub_ts(context["pub_ts"]) or detected_at,
+                    "activity_time_source": "dynamic_pub_time" if context["pub_time"] else "detected_at",
+                    "content": context["text"] or "(无正文摘要)",
+                    "evidence": "目标用户是该话题动态作者",
+                }
+            )
+        return events
+
+    def _build_reaction_event(self, context: dict[str, Any], reaction_event: dict[str, Any]) -> dict[str, Any]:
+        detected_at = now_iso()
+        event_type = str(reaction_event["event_type"])
+        uid = int(reaction_event["target_uid"])
+        return {
+            **base_event(context, self.topic_id, detected_at),
+            "event_id": f"topic:{self.topic_id}:dynamic:{context['dynamic_id']}:uid:{uid}:{event_type}",
+            "event_type": event_type,
+            "target_uid": uid,
+            "target_name": reaction_event.get("target_name") or "",
+            "activity_time": reaction_event.get("activity_time") or detected_at,
+            "activity_time_source": reaction_event.get("activity_time_source") or "detected_at",
+            "content": context["text"] or "(无正文摘要)",
+            "evidence": f"互动列表命中: {reaction_event.get('action_text')}",
+            "raw": reaction_event.get("raw", {}),
+        }
+
+    def _build_comment_event(self, context: dict[str, Any], comment_event: dict[str, Any]) -> dict[str, Any]:
+        detected_at = now_iso()
+        uid = int(comment_event["target_uid"])
+        comment_id = str(comment_event.get("comment_id") or _hash_text(comment_event.get("content", "")))
+        return {
+            **base_event(context, self.topic_id, detected_at),
+            "event_id": f"topic:{self.topic_id}:dynamic:{context['dynamic_id']}:uid:{uid}:comment:{comment_id}",
+            "event_type": "comment",
+            "target_uid": uid,
+            "target_name": comment_event.get("target_name") or "",
+            "activity_time": comment_event.get("activity_time") or detected_at,
+            "activity_time_source": comment_event.get("activity_time_source") or "detected_at",
+            "content": comment_event.get("content") or "",
+            "evidence": "评论区命中目标用户评论",
+            "raw": comment_event.get("raw", {}),
+        }
+
+    async def _handle_event(self, event: dict[str, Any]) -> bool:
+        event_id = str(event["event_id"])
+        if event_id in self.seen_event_ids:
+            logger.debug("活动已处理，跳过: %s", event_id)
+            return False
+
+        self.seen_event_ids.add(event_id)
+        screenshot_path = await self._maybe_capture_comment_screenshot(event)
+        if screenshot_path:
+            event["screenshot_path"] = str(screenshot_path)
+
+        self.archive.append(event)
+        self.total_found += 1
+
+        label = EVENT_LABELS.get(event["event_type"], str(event["event_type"]))
+        logger.info(
+            "发现目标用户活动 | type=%s | uid=%s | dyn=%s | activity_time=%s | content=%s",
+            label,
+            event["target_uid"],
+            _short_dyn_id(event["dynamic_id"]),
+            event["activity_time"],
+            _clip(event["content"], 120),
+        )
+        await self.notifier.send(format_event_message(event), image_path=screenshot_path)
+        return True
+
+    async def _maybe_capture_comment_screenshot(self, event: dict[str, Any]) -> Path | None:
+        if event.get("event_type") != "comment" or not self.comment_screenshot_enabled:
+            return None
+
         try:
-            total_checks += 1
-            check_start = time.time()
-            logger.info(f"【第{total_checks}轮检查】开始...")
-
-            # 获取最新动态
-            dynamics = await get_topic_latest_dynamics(TOPIC_ID, limit=DYNAMIC_LIMIT)
-            await asyncio.sleep(REQUEST_DELAY)
-
-            new_interaction_count = 0
-            dynamics_checked = 0
-
-            for dyn_item in dynamics:
-                dyn_id = dyn_item["id_str"]
-                dynamics_checked += 1
-
-                author = dyn_item.get("modules", {}).get("module_author", {})
-                author_name = author.get("name", "未知")
-                author_mid = author.get("mid", "")
-                pub_time = author.get("pub_time", "")
-
-                # 获取凭据
-                credential, cred_name = cred_manager.get_credential()
-
-                # 检查互动
-                reactions = await check_user_in_reactions(dyn_id, TARGET_UIDS, credential, cred_name)
-                await asyncio.sleep(REQUEST_DELAY)
-
-                for uid, data in reactions.items():
-                    if data["liked"]:
-                        interaction_key = f"{dyn_id}:{uid}:liked"
-                        if interaction_key not in seen_interactions:
-                            seen_interactions.add(interaction_key)
-                            msg = f"🔥 UID {uid} 点赞了动态\n动态ID: {dyn_id}\n作者: {author_name} (UID: {author_mid})\n时间: {pub_time}"
-                            logger.info(f"✓ [点赞] UID {uid} | 动态:{dyn_id[:12]}.. | 作者:{author_name}")
-                            await send_gotify("B站互动监控 - 点赞", msg, priority=7)
-                            new_interaction_count += 1
-                            total_found += 1
-
-                    if data["reposted"]:
-                        interaction_key = f"{dyn_id}:{uid}:reposted"
-                        if interaction_key not in seen_interactions:
-                            seen_interactions.add(interaction_key)
-                            msg = f"🔄 UID {uid} 转发了动态\n动态ID: {dyn_id}\n作者: {author_name} (UID: {author_mid})\n时间: {pub_time}"
-                            logger.info(f"✓ [转发] UID {uid} | 动态:{dyn_id[:12]}.. | 作者:{author_name}")
-                            await send_gotify("B站互动监控 - 转发", msg, priority=8)
-                            new_interaction_count += 1
-                            total_found += 1
-
-                # 检查评论
-                credential, cred_name = cred_manager.get_credential()
-                comments = await check_user_in_comments(dyn_id, TARGET_UIDS, credential, cred_name)
-                await asyncio.sleep(REQUEST_DELAY)
-
-                for uid, content in comments.items():
-                    interaction_key = f"{dyn_id}:{uid}:commented"
-                    if interaction_key not in seen_interactions:
-                        seen_interactions.add(interaction_key)
-                        msg = f"💬 UID {uid} 评论了动态\n动态ID: {dyn_id}\n作者: {author_name} (UID: {author_mid})\n评论: {content}\n时间: {pub_time}"
-                        logger.info(f"✓ [评论] UID {uid} | 动态:{dyn_id[:12]}.. | 内容:{content[:30]}")
-                        await send_gotify("B站互动监控 - 评论", msg, priority=6)
-                        new_interaction_count += 1
-                        total_found += 1
-
-            check_elapsed = time.time() - check_start
-
-            # 统计信息
-            cred_stats = cred_manager.get_stats()
-            cred_usage = ", ".join([f"{name}:{count}" for name, count in cred_stats])
-
-            if new_interaction_count == 0:
-                logger.info(f"✗ 本轮无新互动 | 检查:{dynamics_checked}条动态 | 耗时:{check_elapsed:.1f}s | 账号使用:[{cred_usage}]")
+            configured_credential = str(getattr(config, "SCREENSHOT_CREDENTIAL_FILE", "") or "").strip()
+            if configured_credential:
+                credential_file = Path(configured_credential)
             else:
-                logger.info(f"✓ 本轮发现 {new_interaction_count} 个新互动 | 检查:{dynamics_checked}条 | 耗时:{check_elapsed:.1f}s | 累计:{total_found}个 | 追踪:{len(seen_interactions)}个")
-                logger.info(f"  账号使用统计: [{cred_usage}]")
+                credential_file = first_credential_file(config.CREDENTIALS_DIR)
 
-            # 限制缓存（保留最近2000个互动记录）
-            if len(seen_interactions) > 2000:
-                old_count = len(seen_interactions)
-                seen_interactions = set(list(seen_interactions)[-1000:])
-                logger.info(f"缓存清理: {old_count} -> {len(seen_interactions)}")
+            output_path = screenshot_path_for_event(config.SCREENSHOT_DIR, str(event["event_id"]))
+            result = await capture_comment_screenshot(
+                dynamic_url=str(event["dynamic_url"]),
+                comment_text=str(event.get("content") or ""),
+                output_path=output_path,
+                credential_file=credential_file,
+                viewport_width=int(getattr(config, "SCREENSHOT_VIEWPORT_WIDTH", 1000)),
+                viewport_height=int(getattr(config, "SCREENSHOT_VIEWPORT_HEIGHT", 1400)),
+                device_scale_factor=int(getattr(config, "SCREENSHOT_DEVICE_SCALE_FACTOR", 2)),
+                timeout_ms=int(getattr(config, "SCREENSHOT_TIMEOUT_MS", 20000)),
+            )
+            return result
+        except Exception as exc:
+            logger.warning("评论截图失败，继续发送文字通知: event_id=%s error=%s", event.get("event_id"), exc, exc_info=True)
+            return None
 
-        except ResponseCodeException as e:
-            logger.error(f"API错误: {e}")
-            if "412" in str(e):
-                logger.warning("⚠ 触发风控！等待5分钟...")
-                await send_gotify("B站监控 - 风控警告", f"触发412错误，暂停5分钟\n错误: {e}", priority=9)
-                await asyncio.sleep(300)
-        except Exception as e:
-            logger.error(f"未预期错误: {e}", exc_info=True)
+    def _log_startup(self) -> None:
+        logger.info("=" * 72)
+        logger.info("B站话题用户活动监控启动")
+        logger.info("话题 ID: %s", self.topic_id)
+        logger.info("目标用户 UID: %s", self.target_uids)
+        logger.info("检查间隔: %s 秒 | 请求延迟: %s 秒", self.check_interval, self.request_delay)
+        logger.info("每轮动态数: %s | 互动页预算: %s | 评论页预算: %s", self.dynamic_limit, self.max_reaction_pages, self.max_comment_pages)
+        logger.info("凭据数量: %s | 多账号轮询: %s", len(self.cred_manager.credentials), "启用" if config.USE_MULTI_CREDENTIAL else "禁用")
+        logger.info("OneBot 推送: %s | 类型: %s | 目标: %s", "启用" if config.ENABLE_ONEBOT else "禁用", config.ONEBOT_TARGET_TYPE, config.ONEBOT_TARGET_ID)
+        logger.info("日志文件: %s", config.LOG_FILE)
+        logger.info("活动留档: %s", self.archive.path)
+        logger.info("评论截图: %s | 目录: %s", "启用" if self.comment_screenshot_enabled else "禁用", getattr(config, "SCREENSHOT_DIR", "N/A"))
+        logger.info("=" * 72)
 
-        # 等待下一轮
-        logger.debug(f"等待 {CHECK_INTERVAL} 秒后开始下一轮...")
-        await asyncio.sleep(CHECK_INTERVAL)
 
-if __name__ == "__main__":
+def setup_logging() -> None:
+    log_file = Path(config.LOG_FILE)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_level_name = str(getattr(config, "LOG_LEVEL", "INFO")).upper()
+    log_level = getattr(logging, log_level_name, logging.INFO)
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s - [%(levelname)s] %(name)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=[
+            logging.FileHandler(log_file, encoding="utf-8"),
+            logging.StreamHandler(),
+        ],
+        force=True,
+    )
+
+
+def extract_dynamic_context(dyn_item: dict[str, Any]) -> dict[str, Any]:
+    modules = dyn_item.get("modules", {}) or {}
+    author = modules.get("module_author", {}) or {}
+    stat = modules.get("module_stat", {}) or {}
+    module_dynamic = modules.get("module_dynamic", {}) or {}
+    text = _extract_dynamic_text(module_dynamic)
+    dyn_id = str(dyn_item.get("id_str") or dyn_item.get("id") or "")
+
+    return {
+        "dynamic_id": dyn_id,
+        "dynamic_url": f"https://t.bilibili.com/{dyn_id}" if dyn_id else "",
+        "dynamic_type": dyn_item.get("type", ""),
+        "author_name": author.get("name", "未知"),
+        "author_mid": author.get("mid", ""),
+        "pub_time": author.get("pub_time", ""),
+        "pub_ts": author.get("pub_ts", ""),
+        "text": text,
+        "stat_like": _stat_count(stat, "like"),
+        "stat_comment": _stat_count(stat, "comment"),
+        "stat_forward": _stat_count(stat, "forward"),
+        "stat_summary": f"like={_stat_count(stat, 'like')} comment={_stat_count(stat, 'comment')} forward={_stat_count(stat, 'forward')}",
+    }
+
+
+def base_event(context: dict[str, Any], topic_id: int, detected_at: str) -> dict[str, Any]:
+    return {
+        "topic_id": topic_id,
+        "detected_at": detected_at,
+        "dynamic_id": context["dynamic_id"],
+        "dynamic_url": context["dynamic_url"],
+        "dynamic_type": context["dynamic_type"],
+        "dynamic_author_mid": context["author_mid"],
+        "dynamic_author_name": context["author_name"],
+        "dynamic_pub_time": context["pub_time"],
+        "dynamic_pub_ts": context["pub_ts"],
+        "dynamic_stat": {
+            "like": context["stat_like"],
+            "comment": context["stat_comment"],
+            "forward": context["stat_forward"],
+        },
+    }
+
+
+def format_event_message(event: dict[str, Any]) -> str:
+    label = EVENT_LABELS.get(event["event_type"], str(event["event_type"]))
+    return "\n".join(
+        [
+            f"[B站话题监控] {label}",
+            f"目标用户: {event.get('target_name') or event['target_uid']} (UID: {event['target_uid']})",
+            f"活动时间: {event.get('activity_time')} ({event.get('activity_time_source')})",
+            f"动态ID: {event['dynamic_id']}",
+            f"动态作者: {event.get('dynamic_author_name')} (UID: {event.get('dynamic_author_mid')})",
+            f"动态发布时间: {event.get('dynamic_pub_time') or event.get('dynamic_pub_ts')}",
+            f"内容: {_clip(str(event.get('content') or ''), 220)}",
+            f"链接: {event.get('dynamic_url')}",
+        ]
+    )
+
+
+def _extract_dynamic_text(module_dynamic: dict[str, Any]) -> str:
+    desc = module_dynamic.get("desc") or {}
+    if isinstance(desc, dict) and desc.get("text"):
+        return _normalize_text(str(desc["text"]))
+
+    major = module_dynamic.get("major") or {}
+    opus = major.get("opus") or {}
+    summary = opus.get("summary") or {}
+    if isinstance(summary, dict) and summary.get("text"):
+        return _normalize_text(str(summary["text"]))
+
+    archive = major.get("archive") or {}
+    if isinstance(archive, dict):
+        title = archive.get("title") or ""
+        desc_text = archive.get("desc") or ""
+        return _normalize_text(f"{title} {desc_text}".strip())
+
+    return ""
+
+
+def _stat_count(stat: dict[str, Any], key: str) -> Any:
+    value = stat.get(key) or {}
+    if isinstance(value, dict):
+        return value.get("count", 0)
+    return 0
+
+
+def _format_pub_ts(value: Any) -> str:
+    if not value:
+        return ""
     try:
-        asyncio.run(monitor_topic())
+        return datetime.fromtimestamp(int(value)).astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return str(value)
+
+
+def _normalize_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _clip(text: str, limit: int) -> str:
+    text = _normalize_text(text)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _hash_text(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _dynamic_id(dyn_item: dict[str, Any]) -> str:
+    return str(dyn_item.get("id_str") or dyn_item.get("id") or "")
+
+
+def _short_dyn_id(dyn_id: str) -> str:
+    return f"{dyn_id[:12]}.." if len(dyn_id) > 12 else dyn_id
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+async def async_main() -> None:
+    setup_logging()
+    monitor = TopicUserMonitor()
+    await monitor.run_forever()
+
+
+def main() -> None:
+    try:
+        asyncio.run(async_main())
     except KeyboardInterrupt:
         logger.info("监控已停止")
+
+
+if __name__ == "__main__":
+    main()

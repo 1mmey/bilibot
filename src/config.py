@@ -2,6 +2,11 @@
 配置文件 - 监控参数设置
 """
 
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
 # 话题监控配置
 TOPIC_ID = 66066  # 话题ID
 TARGET_UIDS = [266679392]  # 目标用户UID列表（支持多个）
@@ -11,18 +16,27 @@ CHECK_INTERVAL = 60  # 检查间隔（秒）
 REQUEST_DELAY = 2  # 请求间延迟（秒，避免风控）
 DYNAMIC_LIMIT = 20  # 每次获取的动态数量
 USE_MULTI_CREDENTIAL = True  # 是否启用多账号轮询
+MAX_REACTION_PAGES = 3  # 单条动态最多检查的互动页数
+MAX_COMMENT_PAGES = 1  # 单条动态最多检查的评论页数
 
 # 文件路径
-LOG_FILE = "../logs/monitor_log.txt"
-CREDENTIALS_DIR = "../credentials"  # 凭据目录，支持多个文件
-SCREENSHOT_DIR = "../screenshots"
+LOG_FILE = PROJECT_ROOT / "logs" / "monitor_log.txt"
+LOG_LEVEL = "INFO"
+CREDENTIALS_DIR = PROJECT_ROOT / "credentials"  # 凭据目录，支持多个文件
+ACTIVITY_ARCHIVE_FILE = PROJECT_ROOT / "data" / "activity_events.jsonl"
 
-# 截图配置
-ENABLE_SCREENSHOT = False  # 是否启用自动截图
-SCREENSHOT_QUALITY = 2  # 截图质量倍数（1或2）
+# 评论截图配置
+ENABLE_COMMENT_SCREENSHOT = True  # 评论命中时截图并随 QQ 推送
+SCREENSHOT_DIR = PROJECT_ROOT / "screenshots"
+SCREENSHOT_CREDENTIAL_FILE = ""  # 留空时自动使用 credentials/ 下第一个凭据
+SCREENSHOT_VIEWPORT_WIDTH = 1000
+SCREENSHOT_VIEWPORT_HEIGHT = 1400
+SCREENSHOT_DEVICE_SCALE_FACTOR = 2
+SCREENSHOT_TIMEOUT_MS = 20000
 
-# Gotify推送配置
-ENABLE_GOTIFY = False  # 是否启用Gotify推送
-GOTIFY_URL = "http://your-vps:8008"  # Gotify服务地址
-GOTIFY_TOKEN = "your-app-token"  # Gotify应用Token
-GOTIFY_PRIORITY = 5  # 推送优先级（0-10）
+# OneBot (NapCat) 推送配置
+ENABLE_ONEBOT = True  # 是否启用OneBot推送
+ONEBOT_HTTP_URL = "http://localhost:3000"  # OneBot HTTP API地址
+ONEBOT_ACCESS_TOKEN = ""  # OneBot访问令牌，未设置secret时留空
+ONEBOT_TARGET_TYPE = "private"  # 推送类型: private(私聊) 或 group(群聊)
+ONEBOT_TARGET_ID = 123456789  # 目标QQ号或群号

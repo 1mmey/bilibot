@@ -1,0 +1,3 @@
+aiohttp>=3.9
+bilibili-api-python>=17.0
+playwright>=1.40

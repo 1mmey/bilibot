@@ -1,16 +1,15 @@
 import asyncio
 import json
-import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "bilibili-api"))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from bilibili_api import login_v2  # noqa: E402
 
 
-OUT_PATH = Path("credentials")
-QR_PATH = Path("credentials") / "bilibili_login_qrcode.png"
+OUT_PATH = PROJECT_ROOT / "credentials"
+QR_PATH = OUT_PATH / "bilibili_login_qrcode.png"
 
 
 def get_next_credential_path():

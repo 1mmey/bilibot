@@ -7,9 +7,11 @@ credentials/
 # 日志文件
 logs/
 *.log
-*.txt
 
-# 截图
+# 活动留档
+data/
+
+# 评论截图
 screenshots/
 *.png
 *.jpg
@@ -54,11 +56,6 @@ ENV/
 *.tmp
 .DS_Store
 Thumbs.db
-
-# Node
-node_modules/
-package-lock.json
-yarn.lock
 
 # 捕获的数据
 captures*/

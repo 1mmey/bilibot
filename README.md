@@ -1,232 +1,104 @@
-# B站话题用户互动监控系统
+# B站话题用户活动监控
 
-一个用于监控B站特定话题下目标用户互动行为的自动化工具。
+用于低频监控指定 B 站话题下目标用户的公开活动痕迹：
 
-## 功能特性
+- 发布话题相关动态
+- 点赞候选动态
+- 转发候选动态
+- 在候选动态下评论
 
-- ✅ 监控指定话题下的最新动态
-- ✅ 检测目标用户的点赞、转发、评论行为
-- ✅ 自动截图保存动态内容
-- ✅ 支持多用户同时监控
-- ✅ 智能防风控机制
-- ✅ **双账号轮询** - 降低风控风险，加速查询
-- ✅ **Gotify推送** - 实时通知到手机/桌面
-- ✅ **详细日志** - API响应时间、账号使用统计
-- ✅ **VPS部署** - systemd服务，开机自启
+推送方式只保留 QQ / OneBot（NapCat）。检测到活动后，脚本会写入本地 JSONL 留档：`data/activity_events.jsonl`。
+当命中评论事件时，脚本会尝试截取评论所在页面并随 QQ 消息一起推送。
 
-## 项目结构
+## 发行版结构
 
-```
+```text
 .
-├── src/                          # 源代码
-│   ├── config.py                 # 配置文件
-│   ├── monitor-topic-user.py     # 主监控脚本
-│   ├── screenshot-dynamic.py     # 动态截图工具
-│   ├── bili-login-save.py        # 登录凭据获取
-│   ├── topic-capture.mjs         # 话题动态抓取
-│   └── topic-like-users.mjs      # 点赞用户抓取
-├── docs/                         # 文档
-│   ├── 监控脚本使用说明.md
-│   ├── B站话题动态点赞用户抓取方法.md
-│   ├── 星瞳活动监控与风控方案.md
-│   └── VPS部署指南.md           # VPS部署文档
-├── deploy/                       # 部署脚本
-│   ├── install-gotify.sh         # Gotify安装脚本
-│   └── deploy-monitor.sh         # 监控服务部署脚本
-├── logs/                         # 日志文件
-├── screenshots/                  # 截图保存
-├── data/                         # 数据缓存
-├── credentials/                  # 登录凭据（不提交）
-├── bilibili-api/                 # bilibili-api库
-├── .gitignore                    # Git忽略文件
-├── README.md                     # 项目说明
-└── CLAUDE.md                     # 项目配置
+├── requirements.txt
+├── src/
+│   ├── config.py                 # 监控配置
+│   ├── monitor-topic-user.py     # 主监控程序
+│   ├── bili_client.py            # B站接口封装
+│   ├── credential_manager.py     # 登录凭据加载与轮询
+│   ├── notifier.py               # OneBot推送
+│   ├── activity_archive.py       # 活动JSONL留档
+│   ├── screenshot_dynamic.py     # 评论截图
+│   └── bili-login-save.py        # 扫码登录保存凭据
+└── docs/
+    ├── 监控脚本使用说明.md
+    ├── OneBot推送配置指南.md
+    └── VPS部署指南.md
 ```
 
-## 快速开始
+运行时生成的 `credentials/`、`logs/`、`data/`、`screenshots/` 不提交到发行包。
 
-### 1. 安装依赖
+## 安装
 
 ```bash
-# Python依赖
-cd bilibili-api
+python -m venv .venv
+.venv\Scripts\activate
 pip install -r requirements.txt
-pip install aiohttp playwright
-
-# Playwright浏览器
 playwright install chromium
-
-# 返回项目根目录
-cd ..
 ```
 
-### 2. 获取登录凭据
+Linux / macOS：
+
+```bash
+source .venv/bin/activate
+pip install -r requirements.txt
+playwright install chromium
+```
+
+## 获取登录凭据
 
 ```bash
 python src/bili-login-save.py
 ```
 
-扫码登录后，凭据会保存到 `credentials/bilibili_credential.json`
+扫码登录后，凭据会保存到 `credentials/bilibili_credential.json`。多账号轮询时重复运行即可，脚本会自动生成递增文件名。
 
-**双账号配置**（推荐）：
-```bash
-# 多次运行，每次用不同账号登录，手动重命名文件
-python src/bili-login-save.py
-mv credentials/bilibili_credential.json credentials/bilibili_credential_2.json
-```
-
-### 3. 配置监控参数
+## 配置
 
 编辑 `src/config.py`：
 
 ```python
-TOPIC_ID = 66066           # 话题ID
-TARGET_UIDS = [266679392]  # 目标用户UID列表
-CHECK_INTERVAL = 60        # 检查间隔（秒）
-REQUEST_DELAY = 2          # 请求延迟（秒）- 双账号可降低
-USE_MULTI_CREDENTIAL = True  # 启用多账号轮询
+TOPIC_ID = 66066
+TARGET_UIDS = [266679392]
 
-# Gotify推送配置
-ENABLE_GOTIFY = True
-GOTIFY_URL = "http://your-vps:8008"
-GOTIFY_TOKEN = "your-token"
+CHECK_INTERVAL = 60
+REQUEST_DELAY = 2
+DYNAMIC_LIMIT = 20
+MAX_REACTION_PAGES = 3
+MAX_COMMENT_PAGES = 1
+USE_MULTI_CREDENTIAL = True
+
+ENABLE_COMMENT_SCREENSHOT = True
+SCREENSHOT_DIR = PROJECT_ROOT / "screenshots"
+
+ENABLE_ONEBOT = True
+ONEBOT_HTTP_URL = "http://localhost:3000"
+ONEBOT_ACCESS_TOKEN = ""
+ONEBOT_TARGET_TYPE = "private"
+ONEBOT_TARGET_ID = 123456789
 ```
 
-### 4. 运行监控
+## 运行
 
 ```bash
-# 进入src目录
-cd src
-
-# 运行监控脚本
-python monitor-topic-user.py
+python src/monitor-topic-user.py
 ```
 
-日志会自动保存到 `logs/monitor_log.txt`
+日志默认写入 `logs/monitor_log.txt`。活动留档默认写入 `data/activity_events.jsonl`，并用于重启后的事件去重。评论截图默认写入 `screenshots/`，成功后会作为 OneBot 图片消息一并发送。
 
-## 新特性说明
+## 风控边界
 
-### 🚀 双账号轮询
+- 只监控明确的话题、动态或候选集合。
+- 不做全站扫描、关键词穷举、代理池轮换或验证码绕过。
+- 出现 412、429、403、验证码或登录异常时应降速或暂停。
+- 不要公开 `credentials/`、Cookie、OneBot token、日志或活动留档。
 
-支持多个B站账号凭据轮流使用，显著降低风控风险：
+## 文档
 
-**优势**：
-- 分散请求压力，避免单账号频繁访问
-- 触发风控概率降低60%+
-- 可将 `REQUEST_DELAY` 从3秒降至2秒
-- 每轮检查时间缩短25%
-
-**配置方法**：
-```bash
-credentials/
-├── bilibili_credential.json    # 账号1
-└── bilibili_credential_2.json  # 账号2
-```
-
-### 📱 Gotify推送
-
-实时推送互动通知到手机/桌面：
-
-- 点赞：优先级7（高）
-- 转发：优先级8（很高）
-- 评论：优先级6（中）
-- 风控警告：优先级9（紧急）
-
-**部署Gotify**：
-```bash
-# 使用提供的一键安装脚本
-sudo bash deploy/install-gotify.sh
-```
-
-### 📊 详细日志
-
-新增丰富的统计信息：
-
-```
-2026-06-12 10:30:15 - [INFO] ✓ 本轮发现 3 个新互动 | 检查:20条 | 耗时:25.6s | 累计:156个 | 追踪:156个
-2026-06-12 10:30:15 - [INFO]   账号使用统计: [bilibili_credential.json:45, bilibili_credential_2.json:43]
-2026-06-12 10:30:02 - [DEBUG] 获取动态列表: 20条, 耗时: 1.23s
-2026-06-12 10:30:05 - [DEBUG] 检查互动 (dyn:12125900.., cred:bilibili_credential.json): 1页, 耗时: 0.85s
-```
-
-## VPS部署
-
-详见 [VPS部署指南](docs/VPS部署指南.md)
-
-**快速命令**：
-```bash
-# 1. 安装Gotify
-scp deploy/install-gotify.sh vps:~
-ssh vps "sudo bash install-gotify.sh"
-
-# 2. 部署监控服务
-tar czf biliapi-monitor.tar.gz bilibili-api/ src/ credentials/
-scp biliapi-monitor.tar.gz deploy/deploy-monitor.sh vps:~
-ssh vps "sudo bash deploy-monitor.sh"
-
-# 3. 启动服务
-ssh vps "sudo systemctl start biliapi-monitor"
-```
-
-## 使用说明
-
-详细文档请查看 `docs/` 目录：
-
-- `监控脚本使用说明.md` - 完整使用指南
-- `B站话题动态点赞用户抓取方法.md` - API技术细节
-- `星瞳活动监控与风控方案.md` - 风控策略
-- `VPS部署指南.md` - VPS部署详解
-
-## 技术架构
-
-- **bilibili-api** (v17.4.0) - B站API封装库
-- **Playwright** - 浏览器自动化截图
-- **asyncio** - 异步IO提高效率
-- **logging** - 标准日志模块
-- **Gotify** - 开源推送服务
-
-## 核心特性说明
-
-### 智能缓存机制
-
-监控脚本使用"动态ID:用户ID:行为"作为缓存键，确保：
-- 不会重复通知同一个互动
-- 能检测到"动态早已存在，用户后来才互动"的情况
-
-### 防风控策略
-
-- 双账号轮询分散请求
-- 请求间隔2-3秒（可配置）
-- 检查最近20条动态避免遗漏
-- 触发412错误自动等待5分钟
-- 详细日志记录账号使用情况
-
-### 截图功能
-
-使用Playwright自动截取动态卡片，保留完整视觉效果。
-
-## 性能对比
-
-| 配置 | 单账号 | 双账号 |
-|------|--------|--------|
-| CHECK_INTERVAL | 60秒 | 60秒 |
-| REQUEST_DELAY | 3秒 | 2秒 |
-| 每轮检查时间 | ~80秒 | ~60秒 |
-| 风控风险 | 中 | 低 |
-| 单日请求数 | ~1000 | ~1200 |
-
-## 注意事项
-
-1. **仅供学习测试**，不得用于商业用途或恶意行为
-2. **保护好登录凭据**，不要提交到公开仓库
-3. **合理设置检查间隔**，避免对B站服务器造成压力
-4. **推荐使用双账号**，显著降低风控风险
-
-## 许可证
-
-GPL-3.0
-
-## 相关项目
-
-- [bilibili-api](https://github.com/nemo2011/bilibili-api) - B站API Python封装
-- [Gotify](https://gotify.net/) - 开源推送服务
+- [监控脚本使用说明](docs/监控脚本使用说明.md)
+- [OneBot推送配置指南](docs/OneBot推送配置指南.md)
+- [VPS部署指南](docs/VPS部署指南.md)

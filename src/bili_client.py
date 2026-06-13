@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime
+from typing import Any
+
+from bilibili_api import Credential, comment, dynamic
+from bilibili_api.utils.network import Api
+
+
+logger = logging.getLogger(__name__)
+
+FEATURES = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard"
+
+
+class BiliTopicClient:
+    """Bilibili topic feed, reaction and comment probes used by the monitor."""
+
+    async def get_topic_latest_dynamics(self, topic_id: int, limit: int) -> list[dict[str, Any]]:
+        start_time = time.time()
+        api_data = {
+            "url": "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/topic",
+            "method": "GET",
+            "verify": False,
+        }
+        params = {
+            "topic_id": topic_id,
+            "sort_by": "3",
+            "page_size": limit,
+            "features": FEATURES,
+        }
+
+        result = await Api(**api_data).update_params(**params).result
+        items = result.get("topic_card_list", {}).get("items", [])
+        dynamics = [item.get("dynamic_card_item", {}) for item in items if item.get("dynamic_card_item")]
+        elapsed = time.time() - start_time
+        logger.info("话题动态拉取完成: topic=%s limit=%s got=%s elapsed=%.2fs", topic_id, limit, len(dynamics), elapsed)
+        return dynamics
+
+    async def find_target_reactions(
+        self,
+        dyn_id: str,
+        target_uids: list[int],
+        credential: Credential,
+        cred_name: str,
+        max_pages: int,
+        page_delay: float,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        start_time = time.time()
+        dyn = dynamic.Dynamic(int(dyn_id), credential=credential)
+        target_uids_str = {str(uid) for uid in target_uids}
+        offset = ""
+        events: list[dict[str, Any]] = []
+        scanned = 0
+        pages_fetched = 0
+        has_more = False
+
+        for page in range(1, max_pages + 1):
+            reaction_data = await dyn.get_reaction(offset=offset)
+            items = reaction_data.get("items", []) or []
+            scanned += len(items)
+            pages_fetched += 1
+            has_more = bool(reaction_data.get("has_more"))
+
+            logger.debug(
+                "互动页检查: dyn=%s page=%s items=%s has_more=%s cred=%s",
+                _short_dyn_id(dyn_id),
+                page,
+                len(items),
+                has_more,
+                cred_name,
+            )
+
+            for item in items:
+                mid = str(item.get("mid", ""))
+                if mid not in target_uids_str:
+                    continue
+
+                action_text = item.get("action", "")
+                if action_text not in ("赞了", "转发了"):
+                    continue
+
+                events.append(
+                    {
+                        "target_uid": int(mid),
+                        "target_name": item.get("name") or "",
+                        "event_type": "like" if action_text == "赞了" else "repost",
+                        "action_text": action_text,
+                        "activity_time": item.get("desc") or "",
+                        "activity_time_source": "reaction_desc" if item.get("desc") else "detected_at",
+                        "raw": {
+                            "mid": item.get("mid"),
+                            "name": item.get("name"),
+                            "action": item.get("action"),
+                            "desc": item.get("desc") or "",
+                        },
+                    }
+                )
+
+            if not has_more:
+                break
+
+            offset = reaction_data.get("offset", "")
+            if not offset:
+                break
+            await asyncio.sleep(page_delay)
+
+        elapsed = time.time() - start_time
+        stats = {
+            "pages": pages_fetched,
+            "items": scanned,
+            "hits": len(events),
+            "has_more_after_limit": has_more and pages_fetched >= max_pages,
+            "elapsed": elapsed,
+        }
+        logger.info(
+            "互动检查完成: dyn=%s cred=%s pages=%s items=%s hits=%s elapsed=%.2fs",
+            _short_dyn_id(dyn_id),
+            cred_name,
+            pages_fetched,
+            scanned,
+            len(events),
+            elapsed,
+        )
+        return events, stats
+
+    async def find_target_comments(
+        self,
+        dyn_id: str,
+        target_uids: list[int],
+        credential: Credential,
+        cred_name: str,
+        max_pages: int,
+        page_delay: float,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        start_time = time.time()
+        dyn = dynamic.Dynamic(int(dyn_id), credential=credential)
+        target_uids_str = {str(uid) for uid in target_uids}
+        events: list[dict[str, Any]] = []
+        pages_fetched = 0
+        replies_scanned = 0
+
+        info = await dyn.get_info()
+        basic = info.get("item", {}).get("basic", {})
+        rid_str = basic.get("rid_str")
+        comment_type = basic.get("comment_type")
+        if not rid_str or not comment_type:
+            logger.info("动态无可用评论区信息: dyn=%s cred=%s", _short_dyn_id(dyn_id), cred_name)
+            return events, {
+                "pages": 0,
+                "items": 0,
+                "hits": 0,
+                "elapsed": time.time() - start_time,
+                "rid": rid_str,
+                "comment_type": comment_type,
+            }
+
+        for page_index in range(1, max_pages + 1):
+            comments_data = await comment.get_comments(
+                oid=int(rid_str),
+                type_=comment.CommentResourceType(int(comment_type)),
+                page_index=page_index,
+                credential=credential,
+            )
+            replies = comments_data.get("replies") or []
+            pages_fetched += 1
+            replies_scanned += len(replies)
+
+            logger.debug(
+                "评论页检查: dyn=%s rid=%s type=%s page=%s replies=%s cred=%s",
+                _short_dyn_id(dyn_id),
+                rid_str,
+                comment_type,
+                page_index,
+                len(replies),
+                cred_name,
+            )
+
+            for reply in replies:
+                mid = _reply_mid(reply)
+                if str(mid) not in target_uids_str:
+                    continue
+
+                content = reply.get("content", {}).get("message", "")
+                ctime = reply.get("ctime")
+                events.append(
+                    {
+                        "target_uid": int(mid),
+                        "target_name": reply.get("member", {}).get("uname") or "",
+                        "event_type": "comment",
+                        "comment_id": reply.get("rpid_str") or reply.get("rpid") or "",
+                        "activity_time": _format_timestamp(ctime) if ctime else "",
+                        "activity_time_source": "comment_ctime" if ctime else "detected_at",
+                        "content": content,
+                        "raw": {
+                            "rpid": reply.get("rpid_str") or reply.get("rpid"),
+                            "ctime": ctime,
+                        },
+                    }
+                )
+
+            if not replies:
+                break
+            await asyncio.sleep(page_delay)
+
+        elapsed = time.time() - start_time
+        stats = {
+            "pages": pages_fetched,
+            "items": replies_scanned,
+            "hits": len(events),
+            "elapsed": elapsed,
+            "rid": rid_str,
+            "comment_type": comment_type,
+        }
+        logger.info(
+            "评论检查完成: dyn=%s cred=%s rid=%s type=%s pages=%s replies=%s hits=%s elapsed=%.2fs",
+            _short_dyn_id(dyn_id),
+            cred_name,
+            rid_str,
+            comment_type,
+            pages_fetched,
+            replies_scanned,
+            len(events),
+            elapsed,
+        )
+        return events, stats
+
+
+def _reply_mid(reply: dict[str, Any]) -> Any:
+    return reply.get("mid") or reply.get("member", {}).get("mid")
+
+
+def _format_timestamp(value: Any) -> str:
+    try:
+        return datetime.fromtimestamp(int(value)).astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return str(value)
+
+
+def _short_dyn_id(dyn_id: str) -> str:
+    return f"{dyn_id[:12]}.." if len(dyn_id) > 12 else dyn_id
