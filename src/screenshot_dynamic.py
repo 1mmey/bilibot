@@ -56,7 +56,7 @@ async def capture_comment_screenshot(
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
-    text_probe = normalize_text(comment_text)[:40]
+    text_probe = comment_text_probe(comment_text)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -75,6 +75,8 @@ async def capture_comment_screenshot(
             await screenshot_comment_container(page, element, output)
             logger.info("评论截图成功: %s", output)
         else:
+            if text_probe or comment_id:
+                raise RuntimeError(f"未定位到目标评论: comment_id={comment_id or '-'} text={text_probe or '-'}")
             await page.screenshot(path=str(output), full_page=False)
             logger.warning("未定位到评论文本，已保存页面兜底截图: %s", output)
 
@@ -111,10 +113,16 @@ async def prepare_comment_view(page: Any) -> None:
 
 async def find_comment_element(page: Any, text_probe: str, comment_id: str = "") -> Any | None:
     selectors = [
-        "bili-comment-reply-renderer",
         "bili-comment-renderer#comment",
+        "bili-comment-reply-renderer",
         "bili-comment-thread-renderer",
     ]
+
+    if comment_id:
+        for selector in selectors:
+            element = await find_css_container_by_comment_id(page, selector, comment_id)
+            if element:
+                return element
 
     if text_probe:
         for selector in selectors:
@@ -122,10 +130,8 @@ async def find_comment_element(page: Any, text_probe: str, comment_id: str = "")
             if element:
                 return element
 
-    if comment_id:
-        element = await find_css_container_by_comment_id(page, comment_id)
-        if element:
-            return element
+    if text_probe or comment_id:
+        return None
 
     for selector in selectors + [".comment-wrap", ".bili-comment-container"]:
         try:
@@ -153,27 +159,77 @@ async def find_css_container_by_text(page: Any, selector: str, text_probe: str) 
     return None
 
 
-async def find_css_container_by_comment_id(page: Any, comment_id: str) -> Any | None:
+async def find_css_container_by_comment_id(page: Any, selector: str, comment_id: str) -> Any | None:
     if not comment_id:
         return None
-    handle = await page.evaluate_handle(
-        """
-        commentId => {
-          const hosts = [...document.querySelectorAll(
-            'bili-comment-thread-renderer, bili-comment-renderer, bili-comment-reply-renderer'
-          )];
-          for (const host of hosts) {
-            const text = host.outerHTML || '';
-            if (text.includes(commentId)) return host;
-          }
-          return null;
-        }
-        """,
-        str(comment_id),
-    )
-    element = handle.as_element()
-    if await usable_element(element):
-        return element
+    locator = page.locator(selector)
+    for _ in range(8):
+        try:
+            count = await locator.count()
+        except Exception:
+            count = 0
+
+        for index in range(count):
+            try:
+                candidate = locator.nth(index)
+                handle = await candidate.element_handle(timeout=1200)
+                if not await usable_element(handle):
+                    continue
+                matched = await handle.evaluate(
+                    """
+                    (host, commentId) => {
+                      const stack = [host];
+                      const seen = new Set();
+                      const includesId = value => String(value || '').includes(commentId);
+
+                      while (stack.length) {
+                        const node = stack.pop();
+                        if (!node || seen.has(node)) continue;
+                        seen.add(node);
+
+                        if (node.nodeType === Node.TEXT_NODE) {
+                          if (includesId(node.textContent)) return true;
+                          continue;
+                        }
+
+                        if (node.nodeType !== Node.ELEMENT_NODE && !(node instanceof ShadowRoot)) {
+                          continue;
+                        }
+
+                        if (node.nodeType === Node.ELEMENT_NODE) {
+                          const element = node;
+                          if (includesId(element.id)) return true;
+                          for (const attr of element.attributes || []) {
+                            if (includesId(attr.name) || includesId(attr.value)) return true;
+                          }
+                          for (const value of Object.values(element.dataset || {})) {
+                            if (includesId(value)) return true;
+                          }
+                          for (const key of ['rpid', 'oid', 'id']) {
+                            try {
+                              if (includesId(element[key])) return true;
+                            } catch (_) {}
+                          }
+                          if (element.shadowRoot) stack.push(element.shadowRoot);
+                        }
+
+                        for (const child of node.childNodes || []) {
+                          stack.push(child);
+                        }
+                      }
+                      return false;
+                    }
+                    """,
+                    str(comment_id),
+                )
+                if matched:
+                    await candidate.scroll_into_view_if_needed(timeout=1200)
+                    return handle
+            except Exception:
+                continue
+
+        await page.mouse.wheel(0, 800)
+        await page.wait_for_timeout(700)
     return None
 
 
@@ -211,6 +267,13 @@ def screenshot_path_for_event(screenshot_dir: str | Path, event_id: str) -> Path
 
 def normalize_text(text: str) -> str:
     return " ".join(str(text).split())
+
+
+def comment_text_probe(text: str, limit: int = 32) -> str:
+    normalized = normalize_text(text)
+    without_emotes = normalize_text(re.sub(r"\[[^\]]+\]", "", normalized))
+    probe = without_emotes or normalized
+    return probe[:limit]
 
 
 def parse_args() -> argparse.Namespace:
