@@ -57,6 +57,7 @@ USE_MULTI_CREDENTIAL = True
 
 ENABLE_COMMENT_SCREENSHOT = True
 SCREENSHOT_DIR = PROJECT_ROOT / "screenshots"
+ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 
 ENABLE_ONEBOT = True
 ONEBOT_HTTP_URL = "http://127.0.0.1:3000"
@@ -141,19 +142,20 @@ curl -sS http://127.0.0.1:3000/get_login_info
 
 ## 活动留档
 
-活动记录默认写入：
+活动记录默认写入 SQLite：
 
 ```text
-/opt/biliapi-monitor/data/activity_events.jsonl
+/opt/biliapi-monitor/data/activity_events.sqlite3
 ```
 
 查看最近事件：
 
 ```bash
-tail -n 20 /opt/biliapi-monitor/data/activity_events.jsonl
+sqlite3 /opt/biliapi-monitor/data/activity_events.sqlite3 \
+  "SELECT created_at,event_type,target_name,activity_time,dynamic_id,substr(content,1,80) FROM events ORDER BY created_at DESC LIMIT 20;"
 ```
 
-该文件也用于重启后的去重，不建议随意删除。
+该数据库也用于重启后的去重，不建议随意删除。旧版 `/opt/biliapi-monitor/data/activity_events.jsonl` 不再读取，切换后可直接删除。
 
 评论截图默认写入：
 

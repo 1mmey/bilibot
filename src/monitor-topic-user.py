@@ -43,8 +43,9 @@ class TopicUserMonitor:
             use_multi_credential=bool(config.USE_MULTI_CREDENTIAL),
         )
         self.client = BiliTopicClient()
-        self.archive = ActivityArchive(config.ACTIVITY_ARCHIVE_FILE)
-        self.seen_event_ids = self.archive.load_event_ids()
+        archive_db_file = Path(getattr(config, "ACTIVITY_DB_FILE", config.PROJECT_ROOT / "data" / "activity_events.sqlite3"))
+        self.archive = ActivityArchive(archive_db_file)
+        self.recent_event_ids: set[str] = set()
         self.notifier = OneBotNotifier(
             enabled=bool(config.ENABLE_ONEBOT),
             http_url=str(config.ONEBOT_HTTP_URL),
@@ -101,13 +102,13 @@ class TopicUserMonitor:
         elapsed = time.time() - check_start
         cred_usage = ", ".join(f"{name}:{count}" for name, count in self.cred_manager.get_stats())
         logger.info(
-            "【第 %s 轮检查】结束 | 新活动=%s | 候选动态=%s | 耗时=%.1fs | 累计活动=%s | 历史缓存=%s | 账号使用=[%s]",
+            "【第 %s 轮检查】结束 | 新活动=%s | 候选动态=%s | 耗时=%.1fs | 累计活动=%s | 历史事件=%s | 账号使用=[%s]",
             self.total_checks,
             new_count,
             len(dynamics),
             elapsed,
             self.total_found,
-            len(self.seen_event_ids),
+            self.archive.count(),
             cred_usage,
         )
 
@@ -233,16 +234,19 @@ class TopicUserMonitor:
 
     async def _handle_event(self, event: dict[str, Any]) -> bool:
         event_id = str(event["event_id"])
-        if event_id in self.seen_event_ids:
+        if event_id in self.recent_event_ids or self.archive.has_event(event_id):
             logger.debug("活动已处理，跳过: %s", event_id)
             return False
 
-        self.seen_event_ids.add(event_id)
         screenshot_path = await self._maybe_capture_comment_screenshot(event)
         if screenshot_path:
             event["screenshot_path"] = str(screenshot_path)
 
-        self.archive.append(event)
+        if not self.archive.append(event):
+            logger.debug("活动已被 SQLite 留档，跳过推送: %s", event_id)
+            return False
+
+        self.recent_event_ids.add(event_id)
         self.total_found += 1
 
         label = EVENT_LABELS.get(event["event_type"], str(event["event_type"]))
@@ -295,7 +299,7 @@ class TopicUserMonitor:
         logger.info("凭据数量: %s | 多账号轮询: %s", len(self.cred_manager.credentials), "启用" if config.USE_MULTI_CREDENTIAL else "禁用")
         logger.info("OneBot 推送: %s | 类型: %s | 目标: %s", "启用" if config.ENABLE_ONEBOT else "禁用", config.ONEBOT_TARGET_TYPE, config.ONEBOT_TARGET_ID)
         logger.info("日志文件: %s", config.LOG_FILE)
-        logger.info("活动留档: %s", self.archive.path)
+        logger.info("活动留档数据库: %s", self.archive.path)
         logger.info("评论截图: %s | 目录: %s", "启用" if self.comment_screenshot_enabled else "禁用", getattr(config, "SCREENSHOT_DIR", "N/A"))
         logger.info("=" * 72)
 

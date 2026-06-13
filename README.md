@@ -7,7 +7,7 @@
 - 转发候选动态
 - 在候选动态下评论
 
-推送方式只保留 QQ / OneBot（NapCat）。检测到活动后，脚本会写入本地 JSONL 留档：`data/activity_events.jsonl`。
+推送方式只保留 QQ / OneBot（NapCat）。检测到活动后，脚本会写入本地 SQLite 留档：`data/activity_events.sqlite3`。
 当命中评论事件时，脚本会尝试截取评论所在页面并随 QQ 消息一起推送。
 
 ## 发行版结构
@@ -21,7 +21,8 @@
 │   ├── bili_client.py            # B站接口封装
 │   ├── credential_manager.py     # 登录凭据加载与轮询
 │   ├── notifier.py               # OneBot推送
-│   ├── activity_archive.py       # 活动JSONL留档
+│   ├── activity_archive.py       # 活动SQLite留档
+│   ├── time_utils.py             # 北京时间格式化
 │   ├── screenshot_dynamic.py     # 评论截图
 │   └── bili-login-save.py        # 扫码登录保存凭据
 └── docs/
@@ -74,6 +75,7 @@ USE_MULTI_CREDENTIAL = True
 
 ENABLE_COMMENT_SCREENSHOT = True
 SCREENSHOT_DIR = PROJECT_ROOT / "screenshots"
+ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 
 ENABLE_ONEBOT = True
 ONEBOT_HTTP_URL = "http://localhost:3000"
@@ -88,7 +90,7 @@ ONEBOT_TARGET_ID = 123456789
 python src/monitor-topic-user.py
 ```
 
-日志默认写入 `logs/monitor_log.txt`。活动留档默认写入 `data/activity_events.jsonl`，并用于重启后的事件去重。评论截图默认写入 `screenshots/`，成功后会作为 OneBot 图片消息一并发送。
+日志默认写入 `logs/monitor_log.txt`。活动留档默认写入 `data/activity_events.sqlite3`，并用于重启后的事件去重。旧版 `data/activity_events.jsonl` 不再读取，可直接删除。评论截图默认写入 `screenshots/`，成功后会作为 OneBot 图片消息一并发送。
 
 ## 风控边界
 

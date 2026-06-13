@@ -23,7 +23,7 @@ MAX_COMMENT_PAGES = 1  # 单条动态最多检查的评论页数
 LOG_FILE = PROJECT_ROOT / "logs" / "monitor_log.txt"
 LOG_LEVEL = "INFO"
 CREDENTIALS_DIR = PROJECT_ROOT / "credentials"  # 凭据目录，支持多个文件
-ACTIVITY_ARCHIVE_FILE = PROJECT_ROOT / "data" / "activity_events.jsonl"
+ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 
 # 评论截图配置
 ENABLE_COMMENT_SCREENSHOT = True  # 评论命中时截图并随 QQ 推送
