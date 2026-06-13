@@ -44,12 +44,13 @@ async def capture_comment_screenshot(
     comment_text: str,
     output_path: str | Path,
     credential_file: str | Path,
+    comment_id: str = "",
     viewport_width: int = 1000,
     viewport_height: int = 1400,
     device_scale_factor: int = 2,
     timeout_ms: int = 20000,
 ) -> Path:
-    """Capture the matched comment block if possible, otherwise capture the current page."""
+    """Capture the matched Bilibili comment container, not just the text node."""
 
     from playwright.async_api import async_playwright
 
@@ -66,16 +67,12 @@ async def capture_comment_screenshot(
         await context.add_cookies(load_cookies(credential_file))
         page = await context.new_page()
 
-        try:
-            await page.goto(dynamic_url, wait_until="networkidle", timeout=timeout_ms)
-        except Exception:
-            await page.goto(dynamic_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        await page.goto(comment_url(dynamic_url), wait_until="domcontentloaded", timeout=timeout_ms)
+        await prepare_comment_view(page)
 
-        await page.wait_for_timeout(1500)
-
-        element = await find_comment_element(page, text_probe)
+        element = await find_comment_element(page, text_probe, comment_id)
         if element:
-            await element.screenshot(path=str(output))
+            await screenshot_comment_container(page, element, output)
             logger.info("评论截图成功: %s", output)
         else:
             await page.screenshot(path=str(output), full_page=False)
@@ -86,35 +83,125 @@ async def capture_comment_screenshot(
     return output
 
 
-async def find_comment_element(page: Any, text_probe: str) -> Any | None:
-    if text_probe:
-        for _ in range(6):
-            locator = page.get_by_text(text_probe, exact=False).first
-            try:
-                await locator.scroll_into_view_if_needed(timeout=1500)
-                handle = await locator.element_handle(timeout=1500)
-                if handle:
-                    container = await handle.evaluate_handle(
-                        """
-                        node => node.closest(
-                          '.reply-item, .comment-item, .bili-comment, .list-item, .reply-card, .sub-reply-item'
-                        ) || node
-                        """
-                    )
-                    element = container.as_element()
-                    return element or handle
-            except Exception:
-                await page.mouse.wheel(0, 900)
-                await page.wait_for_timeout(800)
+async def prepare_comment_view(page: Any) -> None:
+    await page.wait_for_timeout(2000)
+    comment_tab = page.locator(".bili-tabs__nav__item", has_text="评论").first
+    try:
+        await comment_tab.click(timeout=1500)
+    except Exception:
+        pass
 
-    for selector in [".reply-item", ".comment-item", ".bili-comment", ".bili-dyn-item__main", ".opus-module-content"]:
+    for selector in [".comment-wrap", ".bili-comment-container", "bili-comments"]:
         try:
-            element = await page.query_selector(selector)
+            await page.locator(selector).first.scroll_into_view_if_needed(timeout=1500)
+            break
+        except Exception:
+            continue
+
+    for _ in range(8):
+        try:
+            count = await page.locator("bili-comment-thread-renderer, bili-comment-renderer, bili-comment-reply-renderer").count()
+            if count:
+                return
+        except Exception:
+            pass
+        await page.mouse.wheel(0, 800)
+        await page.wait_for_timeout(800)
+
+
+async def find_comment_element(page: Any, text_probe: str, comment_id: str = "") -> Any | None:
+    selectors = [
+        "bili-comment-reply-renderer",
+        "bili-comment-renderer#comment",
+        "bili-comment-thread-renderer",
+    ]
+
+    if text_probe:
+        for selector in selectors:
+            element = await find_css_container_by_text(page, selector, text_probe)
             if element:
                 return element
+
+    if comment_id:
+        element = await find_css_container_by_comment_id(page, comment_id)
+        if element:
+            return element
+
+    for selector in selectors + [".comment-wrap", ".bili-comment-container"]:
+        try:
+            locator = page.locator(selector).first
+            await locator.scroll_into_view_if_needed(timeout=1500)
+            handle = await locator.element_handle(timeout=1500)
+            if await usable_element(handle):
+                return handle
         except Exception:
             continue
     return None
+
+
+async def find_css_container_by_text(page: Any, selector: str, text_probe: str) -> Any | None:
+    locator = page.locator(selector).filter(has_text=text_probe).first
+    for _ in range(8):
+        try:
+            await locator.scroll_into_view_if_needed(timeout=1200)
+            handle = await locator.element_handle(timeout=1200)
+            if await usable_element(handle):
+                return handle
+        except Exception:
+            await page.mouse.wheel(0, 800)
+            await page.wait_for_timeout(700)
+    return None
+
+
+async def find_css_container_by_comment_id(page: Any, comment_id: str) -> Any | None:
+    if not comment_id:
+        return None
+    handle = await page.evaluate_handle(
+        """
+        commentId => {
+          const hosts = [...document.querySelectorAll(
+            'bili-comment-thread-renderer, bili-comment-renderer, bili-comment-reply-renderer'
+          )];
+          for (const host of hosts) {
+            const text = host.outerHTML || '';
+            if (text.includes(commentId)) return host;
+          }
+          return null;
+        }
+        """,
+        str(comment_id),
+    )
+    element = handle.as_element()
+    if await usable_element(element):
+        return element
+    return None
+
+
+async def usable_element(element: Any | None) -> bool:
+    if not element:
+        return False
+    box = await element.bounding_box()
+    return bool(box and box.get("width", 0) >= 220 and box.get("height", 0) >= 40)
+
+
+async def screenshot_comment_container(page: Any, element: Any, output: Path) -> None:
+    box = await element.bounding_box()
+    if box:
+        logger.debug(
+            "评论组件截图区域: x=%.1f y=%.1f width=%.1f height=%.1f",
+            box["x"],
+            box["y"],
+            box["width"],
+            box["height"],
+        )
+    await element.screenshot(path=str(output))
+
+
+def comment_url(dynamic_url: str) -> str:
+    if "comment_on=1" in dynamic_url:
+        return dynamic_url
+    separator = "&" if "?" in dynamic_url else "?"
+    return f"{dynamic_url}{separator}comment_on=1"
 
 
 def screenshot_path_for_event(screenshot_dir: str | Path, event_id: str) -> Path:
@@ -130,6 +217,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="截取 B 站动态评论截图")
     parser.add_argument("dynamic_url")
     parser.add_argument("--comment", default="", help="用于定位评论的文本片段")
+    parser.add_argument("--comment-id", default="", help="评论 rpid，用于辅助定位")
     parser.add_argument("--credential", required=True, help="B站凭据 JSON 文件")
     parser.add_argument("--out", required=True, help="输出图片路径")
     return parser.parse_args()
@@ -137,7 +225,7 @@ def parse_args() -> argparse.Namespace:
 
 async def async_main() -> None:
     args = parse_args()
-    await capture_comment_screenshot(args.dynamic_url, args.comment, args.out, args.credential)
+    await capture_comment_screenshot(args.dynamic_url, args.comment, args.out, args.credential, comment_id=args.comment_id)
 
 
 if __name__ == "__main__":

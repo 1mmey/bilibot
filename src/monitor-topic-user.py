@@ -274,6 +274,7 @@ class TopicUserMonitor:
                 comment_text=str(event.get("content") or ""),
                 output_path=output_path,
                 credential_file=credential_file,
+                comment_id=str(event.get("raw", {}).get("rpid") or ""),
                 viewport_width=int(getattr(config, "SCREENSHOT_VIEWPORT_WIDTH", 1000)),
                 viewport_height=int(getattr(config, "SCREENSHOT_VIEWPORT_HEIGHT", 1400)),
                 device_scale_factor=int(getattr(config, "SCREENSHOT_DEVICE_SCALE_FACTOR", 2)),
