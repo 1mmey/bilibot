@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import logging
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +15,7 @@ from bili_client import BiliTopicClient
 from credential_manager import CredentialManager
 from notifier import OneBotNotifier
 from screenshot_dynamic import capture_comment_screenshot, first_credential_file, screenshot_path_for_event
+from time_utils import format_china_timestamp, now_china_time
 
 
 logger = logging.getLogger(__name__)
@@ -181,7 +181,7 @@ class TopicUserMonitor:
             if author_mid != str(uid):
                 continue
 
-            detected_at = now_iso()
+            detected_at = now_china_time()
             events.append(
                 {
                     **base_event(context, self.topic_id, detected_at),
@@ -198,7 +198,7 @@ class TopicUserMonitor:
         return events
 
     def _build_reaction_event(self, context: dict[str, Any], reaction_event: dict[str, Any]) -> dict[str, Any]:
-        detected_at = now_iso()
+        detected_at = now_china_time()
         event_type = str(reaction_event["event_type"])
         uid = int(reaction_event["target_uid"])
         return {
@@ -215,7 +215,7 @@ class TopicUserMonitor:
         }
 
     def _build_comment_event(self, context: dict[str, Any], comment_event: dict[str, Any]) -> dict[str, Any]:
-        detected_at = now_iso()
+        detected_at = now_china_time()
         uid = int(comment_event["target_uid"])
         comment_id = str(comment_event.get("comment_id") or _hash_text(comment_event.get("content", "")))
         return {
@@ -366,7 +366,7 @@ def format_event_message(event: dict[str, Any]) -> str:
         [
             f"[B站话题监控] {label}",
             f"目标用户: {event.get('target_name') or event['target_uid']} (UID: {event['target_uid']})",
-            f"活动时间: {event.get('activity_time')} ({event.get('activity_time_source')})",
+            f"活动时间: {event.get('activity_time')}",
             f"动态ID: {event['dynamic_id']}",
             f"动态作者: {event.get('dynamic_author_name')} (UID: {event.get('dynamic_author_mid')})",
             f"动态发布时间: {event.get('dynamic_pub_time') or event.get('dynamic_pub_ts')}",
@@ -406,10 +406,7 @@ def _stat_count(stat: dict[str, Any], key: str) -> Any:
 def _format_pub_ts(value: Any) -> str:
     if not value:
         return ""
-    try:
-        return datetime.fromtimestamp(int(value)).astimezone().isoformat(timespec="seconds")
-    except Exception:
-        return str(value)
+    return format_china_timestamp(value)
 
 
 def _normalize_text(text: str) -> str:
@@ -433,10 +430,6 @@ def _dynamic_id(dyn_item: dict[str, Any]) -> str:
 
 def _short_dyn_id(dyn_id: str) -> str:
     return f"{dyn_id[:12]}.." if len(dyn_id) > 12 else dyn_id
-
-
-def now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 async def async_main() -> None:

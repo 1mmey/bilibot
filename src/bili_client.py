@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime
 from typing import Any
 
 from bilibili_api import Credential, comment, dynamic
 from bilibili_api.utils.network import Api
+
+from time_utils import format_china_timestamp
 
 
 logger = logging.getLogger(__name__)
@@ -233,10 +234,7 @@ def _reply_mid(reply: dict[str, Any]) -> Any:
 
 
 def _format_timestamp(value: Any) -> str:
-    try:
-        return datetime.fromtimestamp(int(value)).astimezone().isoformat(timespec="seconds")
-    except Exception:
-        return str(value)
+    return format_china_timestamp(value)
 
 
 def _short_dyn_id(dyn_id: str) -> str:
