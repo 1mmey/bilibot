@@ -89,8 +89,7 @@ class BiliTopicClient:
                         "target_name": item.get("name") or "",
                         "event_type": "like" if action_text == "赞了" else "repost",
                         "action_text": action_text,
-                        "activity_time": item.get("desc") or "",
-                        "activity_time_source": "reaction_desc" if item.get("desc") else "detected_at",
+                        "action_desc": item.get("desc") or "",
                         "raw": {
                             "mid": item.get("mid"),
                             "name": item.get("name"),
@@ -192,8 +191,7 @@ class BiliTopicClient:
                         "target_name": reply.get("member", {}).get("uname") or "",
                         "event_type": "comment",
                         "comment_id": reply.get("rpid_str") or reply.get("rpid") or "",
-                        "activity_time": _format_timestamp(ctime) if ctime else "",
-                        "activity_time_source": "comment_ctime" if ctime else "detected_at",
+                        "commented_at": _format_timestamp(ctime) if ctime else "",
                         "content": content,
                         "raw": {
                             "rpid": reply.get("rpid_str") or reply.get("rpid"),

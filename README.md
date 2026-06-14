@@ -82,6 +82,7 @@ ONEBOT_HTTP_URL = "http://localhost:3000"
 ONEBOT_ACCESS_TOKEN = ""
 ONEBOT_TARGET_TYPE = "private"
 ONEBOT_TARGET_ID = 123456789
+NOTIFICATION_RETRY_LIMIT_PER_ROUND = 5
 ```
 
 ## 运行
@@ -90,7 +91,15 @@ ONEBOT_TARGET_ID = 123456789
 python src/monitor-topic-user.py
 ```
 
-日志默认写入 `logs/monitor_log.txt`。活动留档默认写入 `data/activity_events.sqlite3`，并用于重启后的事件去重。旧版 `data/activity_events.jsonl` 不再读取，可直接删除。评论截图默认写入 `screenshots/`，成功后会作为 OneBot 图片消息一并发送。
+日志默认写入 `logs/monitor_log.txt`。活动留档默认写入 `data/activity_events.sqlite3`，并用于重启后的事件去重。
+
+SQLite 中按事件类型分表：
+
+- `reaction_events`：发布、点赞、转发。B 站互动接口目前没有稳定返回点赞/转发发生时间，所以这里保存发现时间 `discovered_at`，以及接口返回的 `action_desc` 作为原始提示。
+- `comment_events`：评论。`commented_at` 来自评论接口 `ctime`，`discovered_at` 是监控发现该评论的北京时间。
+- `notification_outbox`：QQ 推送队列。`status='sent'` 表示已经由 OneBot 发出；`pending` / `failed` 会在后续轮次补发。
+
+旧版 `data/activity_events.jsonl` 不再读取，可直接删除。评论截图默认写入 `screenshots/`，成功后会作为 OneBot 图片消息一并发送。
 
 ## 风控边界
 

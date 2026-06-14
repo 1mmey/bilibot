@@ -64,6 +64,7 @@ ONEBOT_HTTP_URL = "http://127.0.0.1:3000"
 ONEBOT_ACCESS_TOKEN = ""
 ONEBOT_TARGET_TYPE = "private"
 ONEBOT_TARGET_ID = 123456789
+NOTIFICATION_RETRY_LIMIT_PER_ROUND = 5
 ```
 
 凭据目录：
@@ -152,10 +153,22 @@ curl -sS http://127.0.0.1:3000/get_login_info
 
 ```bash
 sqlite3 /opt/biliapi-monitor/data/activity_events.sqlite3 \
-  "SELECT created_at,event_type,target_name,activity_time,dynamic_id,substr(content,1,80) FROM events ORDER BY created_at DESC LIMIT 20;"
+  "SELECT discovered_at,reaction_type,target_name,dynamic_id,substr(dynamic_text,1,80),notification_status FROM reaction_events ORDER BY discovered_at DESC LIMIT 10;"
+
+sqlite3 /opt/biliapi-monitor/data/activity_events.sqlite3 \
+  "SELECT commented_at,discovered_at,target_name,dynamic_id,substr(comment_text,1,100),screenshot_path,notification_status FROM comment_events ORDER BY commented_at DESC LIMIT 10;"
+
+sqlite3 /opt/biliapi-monitor/data/activity_events.sqlite3 \
+  "SELECT outbox_id,status,attempt_count,next_attempt_at,event_table,event_id,substr(last_error,1,120) FROM notification_outbox WHERE status IN ('pending','failed') ORDER BY outbox_id ASC;"
 ```
 
-该数据库也用于重启后的去重，不建议随意删除。旧版 `/opt/biliapi-monitor/data/activity_events.jsonl` 不再读取，切换后可直接删除。
+该数据库也用于重启后的去重和 QQ 推送补发，不建议随意删除。旧版 `/opt/biliapi-monitor/data/activity_events.jsonl` 不再读取，切换后可直接删除。
+
+字段说明：
+
+- `reaction_events.discovered_at` 是发现点赞/转发/发布活动的北京时间；B 站互动接口目前没有稳定提供点赞/转发发生时间。
+- `comment_events.commented_at` 是评论接口 `ctime` 转成的北京时间，`discovered_at` 是监控发现时间。
+- `notification_outbox.status='sent'` 表示已由 OneBot 发出；`pending` / `failed` 会在后续轮次按 `next_attempt_at` 补发。
 
 评论截图默认写入：
 

@@ -40,3 +40,4 @@ ONEBOT_HTTP_URL = "http://localhost:3000"  # OneBot HTTP API地址
 ONEBOT_ACCESS_TOKEN = ""  # OneBot访问令牌，未设置secret时留空
 ONEBOT_TARGET_TYPE = "private"  # 推送类型: private(私聊) 或 group(群聊)
 ONEBOT_TARGET_ID = 123456789  # 目标QQ号或群号
+NOTIFICATION_RETRY_LIMIT_PER_ROUND = 5  # 每轮最多补发的失败/待发送通知数

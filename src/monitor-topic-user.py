@@ -10,7 +10,7 @@ from typing import Any
 from bilibili_api.exceptions import ResponseCodeException
 
 import config
-from activity_archive import ActivityArchive
+from activity_archive import ActivityArchive, event_table_for
 from bili_client import BiliTopicClient
 from credential_manager import CredentialManager
 from notifier import OneBotNotifier
@@ -54,6 +54,7 @@ class TopicUserMonitor:
             access_token=str(getattr(config, "ONEBOT_ACCESS_TOKEN", "")),
         )
         self.comment_screenshot_enabled = bool(getattr(config, "ENABLE_COMMENT_SCREENSHOT", True))
+        self.notification_retry_limit = int(getattr(config, "NOTIFICATION_RETRY_LIMIT_PER_ROUND", 5))
 
         self.total_checks = 0
         self.total_found = 0
@@ -80,6 +81,7 @@ class TopicUserMonitor:
         self.total_checks += 1
         check_start = time.time()
         logger.info("【第 %s 轮检查】开始", self.total_checks)
+        await self._process_pending_notifications()
 
         dynamics = await self.client.get_topic_latest_dynamics(self.topic_id, self.dynamic_limit)
         await asyncio.sleep(self.request_delay)
@@ -182,16 +184,17 @@ class TopicUserMonitor:
             if author_mid != str(uid):
                 continue
 
-            detected_at = now_china_time()
+            discovered_at = now_china_time()
             events.append(
                 {
-                    **base_event(context, self.topic_id, detected_at),
+                    **base_event(context, self.topic_id),
                     "event_id": f"topic:{self.topic_id}:dynamic:{context['dynamic_id']}:uid:{uid}:publish",
                     "event_type": "publish",
                     "target_uid": uid,
                     "target_name": context["author_name"],
-                    "activity_time": context["pub_time"] or _format_pub_ts(context["pub_ts"]) or detected_at,
-                    "activity_time_source": "dynamic_pub_time" if context["pub_time"] else "detected_at",
+                    "action_text": "发布",
+                    "action_desc": "",
+                    "discovered_at": discovered_at,
                     "content": context["text"] or "(无正文摘要)",
                     "evidence": "目标用户是该话题动态作者",
                 }
@@ -199,34 +202,39 @@ class TopicUserMonitor:
         return events
 
     def _build_reaction_event(self, context: dict[str, Any], reaction_event: dict[str, Any]) -> dict[str, Any]:
-        detected_at = now_china_time()
+        discovered_at = now_china_time()
         event_type = str(reaction_event["event_type"])
         uid = int(reaction_event["target_uid"])
+        action_text = str(reaction_event.get("action_text") or "")
+        action_desc = str(reaction_event.get("action_desc") or "")
         return {
-            **base_event(context, self.topic_id, detected_at),
+            **base_event(context, self.topic_id),
             "event_id": f"topic:{self.topic_id}:dynamic:{context['dynamic_id']}:uid:{uid}:{event_type}",
             "event_type": event_type,
             "target_uid": uid,
             "target_name": reaction_event.get("target_name") or "",
-            "activity_time": reaction_event.get("activity_time") or detected_at,
-            "activity_time_source": reaction_event.get("activity_time_source") or "detected_at",
+            "action_text": action_text,
+            "action_desc": action_desc,
+            "discovered_at": discovered_at,
             "content": context["text"] or "(无正文摘要)",
-            "evidence": f"互动列表命中: {reaction_event.get('action_text')}",
+            "evidence": f"互动列表命中: {action_text}{f' ({action_desc})' if action_desc else ''}",
             "raw": reaction_event.get("raw", {}),
         }
 
     def _build_comment_event(self, context: dict[str, Any], comment_event: dict[str, Any]) -> dict[str, Any]:
-        detected_at = now_china_time()
+        discovered_at = now_china_time()
         uid = int(comment_event["target_uid"])
         comment_id = str(comment_event.get("comment_id") or _hash_text(comment_event.get("content", "")))
         return {
-            **base_event(context, self.topic_id, detected_at),
+            **base_event(context, self.topic_id),
             "event_id": f"topic:{self.topic_id}:dynamic:{context['dynamic_id']}:uid:{uid}:comment:{comment_id}",
             "event_type": "comment",
+            "comment_id": comment_id,
             "target_uid": uid,
             "target_name": comment_event.get("target_name") or "",
-            "activity_time": comment_event.get("activity_time") or detected_at,
-            "activity_time_source": comment_event.get("activity_time_source") or "detected_at",
+            "commented_at": comment_event.get("commented_at") or discovered_at,
+            "discovered_at": discovered_at,
+            "comment_text": comment_event.get("content") or "",
             "content": comment_event.get("content") or "",
             "evidence": "评论区命中目标用户评论",
             "raw": comment_event.get("raw", {}),
@@ -242,7 +250,7 @@ class TopicUserMonitor:
         if screenshot_path:
             event["screenshot_path"] = str(screenshot_path)
 
-        if not self.archive.append(event):
+        if not self.archive.append_event(event):
             logger.debug("活动已被 SQLite 留档，跳过推送: %s", event_id)
             return False
 
@@ -251,15 +259,39 @@ class TopicUserMonitor:
 
         label = EVENT_LABELS.get(event["event_type"], str(event["event_type"]))
         logger.info(
-            "发现目标用户活动 | type=%s | uid=%s | dyn=%s | activity_time=%s | content=%s",
+            "发现目标用户活动 | type=%s | uid=%s | dyn=%s | discovered_at=%s | content=%s",
             label,
             event["target_uid"],
             _short_dyn_id(event["dynamic_id"]),
-            event["activity_time"],
+            event["discovered_at"],
             _clip(event["content"], 120),
         )
-        await self.notifier.send(format_event_message(event), image_path=screenshot_path)
+        message = format_event_message(event)
+        event_table = event_table_for(event)
+        outbox_id = self.archive.enqueue_notification(event_table, event_id, message, str(screenshot_path or ""))
+        if outbox_id:
+            record = self.archive.get_notification(event_table, event_id)
+            if record:
+                await self._send_notification_record(record)
         return True
+
+    async def _process_pending_notifications(self) -> None:
+        records = self.archive.get_pending_notifications(self.notification_retry_limit)
+        if not records:
+            return
+
+        logger.info("开始补发待通知: count=%s", len(records))
+        for record in records:
+            await self._send_notification_record(record)
+
+    async def _send_notification_record(self, record: dict[str, Any]) -> None:
+        outbox_id = int(record["outbox_id"])
+        image_path = record.get("image_path") or None
+        result = await self.notifier.send(str(record["message"]), image_path=image_path)
+        if result:
+            self.archive.mark_notification_sent(outbox_id, now_china_time(), result.message_id)
+            return
+        self.archive.mark_notification_failed(outbox_id, result.error or "OneBot 推送失败", now_china_time())
 
     async def _maybe_capture_comment_screenshot(self, event: dict[str, Any]) -> Path | None:
         if event.get("event_type") != "comment" or not self.comment_screenshot_enabled:
@@ -357,15 +389,15 @@ def extract_dynamic_context(dyn_item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def base_event(context: dict[str, Any], topic_id: int, detected_at: str) -> dict[str, Any]:
+def base_event(context: dict[str, Any], topic_id: int) -> dict[str, Any]:
     return {
         "topic_id": topic_id,
-        "detected_at": detected_at,
         "dynamic_id": context["dynamic_id"],
         "dynamic_url": context["dynamic_url"],
         "dynamic_type": context["dynamic_type"],
         "dynamic_author_mid": context["author_mid"],
         "dynamic_author_name": context["author_name"],
+        "dynamic_text": context["text"],
         "dynamic_pub_time": context["pub_time"],
         "dynamic_pub_ts": context["pub_ts"],
         "dynamic_stat": {
@@ -378,18 +410,36 @@ def base_event(context: dict[str, Any], topic_id: int, detected_at: str) -> dict
 
 def format_event_message(event: dict[str, Any]) -> str:
     label = EVENT_LABELS.get(event["event_type"], str(event["event_type"]))
-    return "\n".join(
-        [
-            f"[B站话题监控] {label}",
-            f"目标用户: {event.get('target_name') or event['target_uid']} (UID: {event['target_uid']})",
-            f"活动时间: {event.get('activity_time')}",
-            f"动态ID: {event['dynamic_id']}",
-            f"动态作者: {event.get('dynamic_author_name')} (UID: {event.get('dynamic_author_mid')})",
-            f"动态发布时间: {event.get('dynamic_pub_time') or event.get('dynamic_pub_ts')}",
-            f"内容: {_clip(str(event.get('content') or ''), 220)}",
-            f"链接: {event.get('dynamic_url')}",
-        ]
-    )
+    lines = [
+        f"[B站话题监控] {label}",
+        f"目标用户: {event.get('target_name') or event['target_uid']} (UID: {event['target_uid']})",
+    ]
+    if event.get("event_type") == "comment":
+        lines.extend(
+            [
+                f"评论时间: {event.get('commented_at')}",
+                f"发现时间: {event.get('discovered_at')}",
+                f"动态ID: {event['dynamic_id']}",
+                f"动态作者: {event.get('dynamic_author_name')} (UID: {event.get('dynamic_author_mid')})",
+                f"动态发布时间: {event.get('dynamic_pub_time') or event.get('dynamic_pub_ts')}",
+                f"评论内容: {_clip(str(event.get('comment_text') or event.get('content') or ''), 220)}",
+                f"链接: {event.get('dynamic_url')}",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"发现时间: {event.get('discovered_at')}",
+                f"动态ID: {event['dynamic_id']}",
+                f"动态作者: {event.get('dynamic_author_name')} (UID: {event.get('dynamic_author_mid')})",
+                f"动态发布时间: {event.get('dynamic_pub_time') or event.get('dynamic_pub_ts')}",
+                f"动态内容: {_clip(str(event.get('content') or ''), 220)}",
+                f"链接: {event.get('dynamic_url')}",
+            ]
+        )
+        if event.get("action_desc"):
+            lines.insert(3, f"互动信息: {event.get('action_desc')}")
+    return "\n".join(lines)
 
 
 def _extract_dynamic_text(module_dynamic: dict[str, Any]) -> str:
