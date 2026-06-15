@@ -48,10 +48,11 @@ sudo -u biliapi nano /opt/biliapi-monitor/src/config.py
 TOPIC_ID = 66066
 TARGET_UIDS = [401315430]
 
-CHECK_INTERVAL = 60
-REQUEST_DELAY = 2
+CHECK_INTERVAL = 5
+REQUEST_DELAY = 0.5
 DYNAMIC_LIMIT = 20
-MAX_REACTION_PAGES = 3
+CHECK_WORKERS = 3
+MAX_REACTION_PAGES = 1
 MAX_COMMENT_PAGES = 1
 USE_MULTI_CREDENTIAL = True
 
@@ -199,6 +200,7 @@ sudo -u biliapi /opt/biliapi-monitor/.venv/bin/python -m compileall /opt/biliapi
 - 增大 `REQUEST_DELAY`。
 - 增大 `CHECK_INTERVAL`。
 - 降低 `DYNAMIC_LIMIT`、`MAX_REACTION_PAGES`、`MAX_COMMENT_PAGES`。
+- 降低 `CHECK_WORKERS`，或把 `REQUEST_DELAY` 提高到 `1.0`。
 - 暂停服务，等待登录态恢复稳定。
 
 ## 维护命令

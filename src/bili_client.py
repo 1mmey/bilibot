@@ -19,6 +19,9 @@ FEATURES = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard"
 class BiliTopicClient:
     """Bilibili topic feed, reaction and comment probes used by the monitor."""
 
+    def __init__(self):
+        self._comment_meta_cache: dict[str, tuple[str, int]] = {}
+
     async def get_topic_latest_dynamics(self, topic_id: int, limit: int) -> list[dict[str, Any]]:
         start_time = time.time()
         api_data = {
@@ -142,10 +145,7 @@ class BiliTopicClient:
         pages_fetched = 0
         replies_scanned = 0
 
-        info = await dyn.get_info()
-        basic = info.get("item", {}).get("basic", {})
-        rid_str = basic.get("rid_str")
-        comment_type = basic.get("comment_type")
+        rid_str, comment_type = await self._get_comment_meta(dyn, dyn_id)
         if not rid_str or not comment_type:
             logger.info("动态无可用评论区信息: dyn=%s cred=%s", _short_dyn_id(dyn_id), cred_name)
             return events, {
@@ -225,6 +225,24 @@ class BiliTopicClient:
             elapsed,
         )
         return events, stats
+
+    async def _get_comment_meta(self, dyn: dynamic.Dynamic, dyn_id: str) -> tuple[str, int | None]:
+        cached = self._comment_meta_cache.get(str(dyn_id))
+        if cached:
+            return cached
+
+        info = await dyn.get_info()
+        basic = info.get("item", {}).get("basic", {})
+        rid_str = str(basic.get("rid_str") or "")
+        comment_type_raw = basic.get("comment_type")
+        try:
+            comment_type = int(comment_type_raw)
+        except (TypeError, ValueError):
+            comment_type = None
+
+        if rid_str and comment_type:
+            self._comment_meta_cache[str(dyn_id)] = (rid_str, comment_type)
+        return rid_str, comment_type
 
 
 def _reply_mid(reply: dict[str, Any]) -> Any:

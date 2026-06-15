@@ -35,7 +35,8 @@ class TopicUserMonitor:
         self.check_interval = int(config.CHECK_INTERVAL)
         self.request_delay = float(config.REQUEST_DELAY)
         self.dynamic_limit = int(config.DYNAMIC_LIMIT)
-        self.max_reaction_pages = int(getattr(config, "MAX_REACTION_PAGES", 3))
+        self.check_workers = max(1, int(getattr(config, "CHECK_WORKERS", 3)))
+        self.max_reaction_pages = int(getattr(config, "MAX_REACTION_PAGES", 1))
         self.max_comment_pages = int(getattr(config, "MAX_COMMENT_PAGES", 1))
 
         self.cred_manager = CredentialManager(
@@ -66,13 +67,18 @@ class TopicUserMonitor:
                 await self.run_once()
             except ResponseCodeException as exc:
                 logger.error("API 错误: %s", exc)
-                if "412" in str(exc):
-                    warning = f"[B站监控] 风控警告\n触发 412 错误，暂停 5 分钟。\n错误: {exc}"
-                    logger.warning("触发 412 风控，暂停 5 分钟")
+                if _is_risk_exception(exc):
+                    warning = f"[B站监控] 风控警告\n触发接口风险信号，暂停 5 分钟。\n错误: {exc}"
+                    logger.warning("触发接口风险信号，暂停 5 分钟")
                     await self.notifier.send(warning)
                     await asyncio.sleep(300)
             except Exception as exc:
                 logger.error("未预期错误: %s", exc, exc_info=True)
+                if _is_risk_exception(exc):
+                    warning = f"[B站监控] 风控警告\n触发接口风险信号，暂停 5 分钟。\n错误: {exc}"
+                    logger.warning("未预期错误包含风险信号，暂停 5 分钟")
+                    await self.notifier.send(warning)
+                    await asyncio.sleep(300)
 
             logger.debug("等待 %s 秒后开始下一轮", self.check_interval)
             await asyncio.sleep(self.check_interval)
@@ -93,13 +99,20 @@ class TopicUserMonitor:
         logger.info("本轮候选动态 ID: %s", ", ".join(_dynamic_id(item) for item in dynamics[:10]))
 
         new_count = 0
-        for index, dyn_item in enumerate(dynamics, start=1):
-            try:
-                new_count += await self._check_dynamic(index, len(dynamics), dyn_item)
-            except ResponseCodeException:
-                raise
-            except Exception as exc:
-                logger.warning("动态检查失败: index=%s error=%s", index, exc, exc_info=True)
+        scan_started = time.time()
+        events = await self._scan_dynamics(dynamics)
+        scan_elapsed = time.time() - scan_started
+        logger.info(
+            "并发查询完成 | workers=%s | 候选动态=%s | 候选活动=%s | 查询耗时=%.1fs",
+            min(self.check_workers, len(dynamics)),
+            len(dynamics),
+            len(events),
+            scan_elapsed,
+        )
+
+        for event in events:
+            if await self._handle_event(event):
+                new_count += 1
 
         elapsed = time.time() - check_start
         cred_usage = ", ".join(f"{name}:{count}" for name, count in self.cred_manager.get_stats())
@@ -114,17 +127,63 @@ class TopicUserMonitor:
             cred_usage,
         )
 
-    async def _check_dynamic(self, index: int, total: int, dyn_item: dict[str, Any]) -> int:
+    async def _scan_dynamics(self, dynamics: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        total = len(dynamics)
+        worker_count = min(self.check_workers, total)
+        queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue()
+        for index, dyn_item in enumerate(dynamics, start=1):
+            queue.put_nowait((index, dyn_item))
+
+        stop_event = asyncio.Event()
+        results: list[tuple[int, list[dict[str, Any]]]] = []
+        risk_errors: list[Exception] = []
+
+        async def worker(worker_id: int) -> None:
+            while not stop_event.is_set():
+                try:
+                    index, dyn_item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+
+                try:
+                    events = await self._scan_dynamic(index, total, dyn_item, worker_id)
+                    results.append((index, events))
+                except ResponseCodeException as exc:
+                    stop_event.set()
+                    risk_errors.append(exc)
+                    logger.error("动态查询触发 API 错误，停止未开始的任务: worker=%s index=%s error=%s", worker_id, index, exc)
+                except Exception as exc:
+                    if _is_risk_exception(exc):
+                        stop_event.set()
+                        risk_errors.append(exc)
+                        logger.error("动态查询触发风险信号，停止未开始的任务: worker=%s index=%s error=%s", worker_id, index, exc)
+                    else:
+                        logger.warning("动态查询失败: worker=%s index=%s error=%s", worker_id, index, exc, exc_info=True)
+                finally:
+                    queue.task_done()
+
+        tasks = [asyncio.create_task(worker(worker_id)) for worker_id in range(1, worker_count + 1)]
+        if tasks:
+            await asyncio.gather(*tasks)
+
+        if risk_errors:
+            raise risk_errors[0]
+
+        results.sort(key=lambda item: item[0])
+        return [event for _, events in results for event in events]
+
+    async def _scan_dynamic(self, index: int, total: int, dyn_item: dict[str, Any], worker_id: int) -> list[dict[str, Any]]:
         context = extract_dynamic_context(dyn_item)
         dyn_id = context["dynamic_id"]
         if not dyn_id:
             logger.info("跳过缺少动态 ID 的候选项: index=%s/%s", index, total)
-            return 0
+            return []
 
         logger.info(
-            "检查动态 %s/%s | dyn=%s | author=%s(%s) | pub=%s | stat=%s | text=%s",
+            "检查动态 %s/%s | worker=%s | dyn=%s | author=%s(%s) | pub=%s | stat=%s | text=%s",
             index,
             total,
+            worker_id,
             _short_dyn_id(dyn_id),
             context["author_name"],
             context["author_mid"],
@@ -133,49 +192,47 @@ class TopicUserMonitor:
             _clip(context["text"], 80),
         )
 
-        new_count = 0
+        events = self._build_publish_events(context)
 
-        for event in self._build_publish_events(context):
-            if await self._handle_event(event):
-                new_count += 1
+        if self.max_reaction_pages > 0 and (_count_positive(context["stat_like"]) or _count_positive(context["stat_forward"])):
+            credential, cred_name = self.cred_manager.get_credential()
+            reaction_events, reaction_stats = await self.client.find_target_reactions(
+                dyn_id=dyn_id,
+                target_uids=self.target_uids,
+                credential=credential,
+                cred_name=cred_name,
+                max_pages=self.max_reaction_pages,
+                page_delay=self.request_delay,
+            )
+            logger.debug("互动检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), reaction_stats)
+            await asyncio.sleep(self.request_delay)
 
-        credential, cred_name = self.cred_manager.get_credential()
-        reaction_events, reaction_stats = await self.client.find_target_reactions(
-            dyn_id=dyn_id,
-            target_uids=self.target_uids,
-            credential=credential,
-            cred_name=cred_name,
-            max_pages=self.max_reaction_pages,
-            page_delay=self.request_delay,
-        )
-        logger.debug("互动检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), reaction_stats)
-        await asyncio.sleep(self.request_delay)
+            for reaction_event in reaction_events:
+                events.append(self._build_reaction_event(context, reaction_event))
+        else:
+            logger.debug("跳过互动检查: dyn=%s like=%s forward=%s", _short_dyn_id(dyn_id), context["stat_like"], context["stat_forward"])
 
-        for reaction_event in reaction_events:
-            event = self._build_reaction_event(context, reaction_event)
-            if await self._handle_event(event):
-                new_count += 1
+        if self.max_comment_pages > 0 and _count_positive(context["stat_comment"]):
+            credential, cred_name = self.cred_manager.get_credential()
+            comment_events, comment_stats = await self.client.find_target_comments(
+                dyn_id=dyn_id,
+                target_uids=self.target_uids,
+                credential=credential,
+                cred_name=cred_name,
+                max_pages=self.max_comment_pages,
+                page_delay=self.request_delay,
+            )
+            logger.debug("评论检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), comment_stats)
+            await asyncio.sleep(self.request_delay)
 
-        credential, cred_name = self.cred_manager.get_credential()
-        comment_events, comment_stats = await self.client.find_target_comments(
-            dyn_id=dyn_id,
-            target_uids=self.target_uids,
-            credential=credential,
-            cred_name=cred_name,
-            max_pages=self.max_comment_pages,
-            page_delay=self.request_delay,
-        )
-        logger.debug("评论检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), comment_stats)
-        await asyncio.sleep(self.request_delay)
+            for comment_event in comment_events:
+                events.append(self._build_comment_event(context, comment_event))
+        else:
+            logger.debug("跳过评论检查: dyn=%s comment=%s", _short_dyn_id(dyn_id), context["stat_comment"])
 
-        for comment_event in comment_events:
-            event = self._build_comment_event(context, comment_event)
-            if await self._handle_event(event):
-                new_count += 1
-
-        if new_count:
-            logger.info("动态命中新活动: dyn=%s count=%s", _short_dyn_id(dyn_id), new_count)
-        return new_count
+        if events:
+            logger.info("动态命中目标活动候选: dyn=%s count=%s", _short_dyn_id(dyn_id), len(events))
+        return events
 
     def _build_publish_events(self, context: dict[str, Any]) -> list[dict[str, Any]]:
         author_mid = str(context["author_mid"])
@@ -327,7 +384,13 @@ class TopicUserMonitor:
         logger.info("话题 ID: %s", self.topic_id)
         logger.info("目标用户 UID: %s", self.target_uids)
         logger.info("检查间隔: %s 秒 | 请求延迟: %s 秒", self.check_interval, self.request_delay)
-        logger.info("每轮动态数: %s | 互动页预算: %s | 评论页预算: %s", self.dynamic_limit, self.max_reaction_pages, self.max_comment_pages)
+        logger.info(
+            "每轮动态数: %s | 并发 worker: %s | 互动页预算: %s | 评论页预算: %s",
+            self.dynamic_limit,
+            self.check_workers,
+            self.max_reaction_pages,
+            self.max_comment_pages,
+        )
         logger.info("凭据数量: %s | 多账号轮询: %s", len(self.cred_manager.credentials), "启用" if config.USE_MULTI_CREDENTIAL else "禁用")
         logger.info("OneBot 推送: %s | 类型: %s | 目标: %s", "启用" if config.ENABLE_ONEBOT else "禁用", config.ONEBOT_TARGET_TYPE, config.ONEBOT_TARGET_ID)
         logger.info("日志文件: %s", config.LOG_FILE)
@@ -469,6 +532,15 @@ def _stat_count(stat: dict[str, Any], key: str) -> Any:
     return 0
 
 
+def _count_positive(value: Any) -> bool:
+    if value in (None, "", 0, "0"):
+        return False
+    try:
+        return int(value) > 0
+    except (TypeError, ValueError):
+        return True
+
+
 def _format_pub_ts(value: Any) -> str:
     if not value:
         return ""
@@ -496,6 +568,11 @@ def _dynamic_id(dyn_item: dict[str, Any]) -> str:
 
 def _short_dyn_id(dyn_id: str) -> str:
     return f"{dyn_id[:12]}.." if len(dyn_id) > 12 else dyn_id
+
+
+def _is_risk_exception(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in ("412", "429", "403", "验证码", "captcha", "login", "登录", "未登录"))
 
 
 async def async_main() -> None:

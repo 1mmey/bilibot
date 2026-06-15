@@ -12,11 +12,12 @@ TOPIC_ID = 66066  # 话题ID
 TARGET_UIDS = [266679392]  # 目标用户UID列表（支持多个）
 
 # 监控参数
-CHECK_INTERVAL = 60  # 检查间隔（秒）
-REQUEST_DELAY = 2  # 请求间延迟（秒，避免风控）
+CHECK_INTERVAL = 5  # 每轮结束后的等待时间（秒）
+REQUEST_DELAY = 0.5  # 单个 worker 内阶段延迟（秒）
 DYNAMIC_LIMIT = 20  # 每次获取的动态数量
 USE_MULTI_CREDENTIAL = True  # 是否启用多账号轮询
-MAX_REACTION_PAGES = 3  # 单条动态最多检查的互动页数
+CHECK_WORKERS = 3  # 同时检查的动态数量
+MAX_REACTION_PAGES = 1  # 单条动态最多检查的互动页数
 MAX_COMMENT_PAGES = 1  # 单条动态最多检查的评论页数
 
 # 文件路径
