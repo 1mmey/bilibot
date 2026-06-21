@@ -14,7 +14,7 @@ from time_utils import format_china_timestamp
 logger = logging.getLogger(__name__)
 
 FEATURES = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard"
-TOPIC_FEED_PAGE_SIZE = 30
+TOPIC_FEED_PAGE_SIZE = 50
 
 
 class BiliTopicClient:

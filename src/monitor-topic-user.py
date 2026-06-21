@@ -40,16 +40,16 @@ class TopicUserMonitor:
         self.dynamic_limit_adaptive = bool(getattr(config, "ENABLE_ADAPTIVE_DYNAMIC_LIMIT", True))
         self.dynamic_limit_max = max(
             self.dynamic_limit_base,
-            int(getattr(config, "DYNAMIC_LIMIT_MAX", self.dynamic_limit_base * 3)),
+            int(getattr(config, "DYNAMIC_LIMIT_MAX", 50)),
         )
-        self.dynamic_limit_step = max(1, int(getattr(config, "DYNAMIC_LIMIT_STEP", self.dynamic_limit_base)))
+        self.dynamic_limit_step = max(1, int(getattr(config, "DYNAMIC_LIMIT_STEP", 10)))
         self.dynamic_limit_burst = min(
             self.dynamic_limit_max,
-            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_BURST", self.dynamic_limit_base * 2))),
+            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_BURST", 50))),
         )
         self.dynamic_limit_peak = min(
             self.dynamic_limit_max,
-            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_PEAK", self.dynamic_limit_base * 2))),
+            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_PEAK", 50))),
         )
         self.dynamic_peak_hours = _normalize_hours(getattr(config, "DYNAMIC_PEAK_HOURS", []))
         self.dynamic_expand_tail_age_minutes = max(0.0, float(getattr(config, "DYNAMIC_EXPAND_TAIL_AGE_MINUTES", 90)))
