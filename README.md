@@ -82,6 +82,17 @@ TARGET_UIDS = [266679392]
 CHECK_INTERVAL = 5
 REQUEST_DELAY = 0.5
 DYNAMIC_LIMIT = 20
+DYNAMIC_PAGE_DELAY = 0.3
+ENABLE_ADAPTIVE_DYNAMIC_LIMIT = True
+DYNAMIC_LIMIT_MAX = 90
+DYNAMIC_LIMIT_STEP = 20
+DYNAMIC_LIMIT_BURST = 60
+DYNAMIC_LIMIT_BURST_ROUNDS = 8
+DYNAMIC_LIMIT_DECAY_ROUNDS = 6
+DYNAMIC_EXPAND_TAIL_AGE_MINUTES = 90
+DYNAMIC_SHRINK_TAIL_AGE_MINUTES = 240
+DYNAMIC_PEAK_HOURS = []
+DYNAMIC_LIMIT_PEAK = 60
 CHECK_WORKERS = 3
 MAX_REACTION_PAGES = 1
 MAX_COMMENT_PAGES = 1
@@ -118,6 +129,8 @@ SQLite 中按事件类型分表：
 - `notification_outbox`：QQ 推送队列。`status='sent'` 表示已经由 OneBot 发出；`pending` / `failed` 会在后续轮次补发。
 
 旧版 `data/activity_events.jsonl` 不再读取，可直接删除。评论截图默认写入 `screenshots/`，成功后会作为 OneBot 图文消息一并发送。评论截图和推送在后台通知任务中执行，不阻塞下一轮动态扫描；同一条评论仍保持文字和图片同步发送。
+
+动态窗口支持自适应扩容：基础窗口由 `DYNAMIC_LIMIT` 决定；当窗口末尾动态仍很新、命中目标用户或进入 `DYNAMIC_PEAK_HOURS` 时，会按 `DYNAMIC_LIMIT_STEP` 扩大，最高不超过 `DYNAMIC_LIMIT_MAX`。安静多轮且窗口覆盖时间充足后，会逐步回落，避免长期高频深翻。
 
 ## 风控边界
 

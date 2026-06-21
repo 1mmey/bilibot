@@ -14,6 +14,7 @@ from time_utils import format_china_timestamp
 logger = logging.getLogger(__name__)
 
 FEATURES = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard"
+TOPIC_FEED_PAGE_SIZE = 30
 
 
 class BiliTopicClient:
@@ -22,25 +23,73 @@ class BiliTopicClient:
     def __init__(self):
         self._comment_meta_cache: dict[str, tuple[str, int]] = {}
 
-    async def get_topic_latest_dynamics(self, topic_id: int, limit: int) -> list[dict[str, Any]]:
+    async def get_topic_latest_dynamics(self, topic_id: int, limit: int, page_delay: float = 0.0) -> list[dict[str, Any]]:
         start_time = time.time()
         api_data = {
             "url": "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/topic",
             "method": "GET",
             "verify": False,
         }
-        params = {
-            "topic_id": topic_id,
-            "sort_by": "3",
-            "page_size": limit,
-            "features": FEATURES,
-        }
 
-        result = await Api(**api_data).update_params(**params).result
-        items = result.get("topic_card_list", {}).get("items", [])
-        dynamics = [item.get("dynamic_card_item", {}) for item in items if item.get("dynamic_card_item")]
+        limit = max(1, int(limit))
+        dynamics: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        offset = ""
+        has_more = True
+        pages = 0
+
+        while len(dynamics) < limit and has_more:
+            page_size = min(TOPIC_FEED_PAGE_SIZE, limit - len(dynamics))
+            params = {
+                "topic_id": topic_id,
+                "sort_by": "3",
+                "page_size": page_size,
+                "features": FEATURES,
+            }
+            if offset:
+                params["offset"] = offset
+
+            result = await Api(**api_data).update_params(**params).result
+            card_list = result.get("topic_card_list", {}) or {}
+            items = card_list.get("items", []) or []
+            pages += 1
+            new_count = 0
+
+            for item in items:
+                dyn_item = item.get("dynamic_card_item", {}) or {}
+                if not dyn_item:
+                    continue
+                dyn_id = _dynamic_key(dyn_item)
+                if dyn_id and dyn_id in seen_ids:
+                    continue
+                if dyn_id:
+                    seen_ids.add(dyn_id)
+                dynamics.append(dyn_item)
+                new_count += 1
+                if len(dynamics) >= limit:
+                    break
+
+            has_more = bool(card_list.get("has_more"))
+            offset = str(card_list.get("offset") or "")
+            logger.debug(
+                "话题动态页拉取: topic=%s page=%s page_size=%s items=%s new=%s total=%s has_more=%s offset=%s",
+                topic_id,
+                pages,
+                page_size,
+                len(items),
+                new_count,
+                len(dynamics),
+                has_more,
+                bool(offset),
+            )
+
+            if not offset or not new_count:
+                break
+            if len(dynamics) < limit and has_more and page_delay > 0:
+                await asyncio.sleep(page_delay)
+
         elapsed = time.time() - start_time
-        logger.info("话题动态拉取完成: topic=%s limit=%s got=%s elapsed=%.2fs", topic_id, limit, len(dynamics), elapsed)
+        logger.info("话题动态拉取完成: topic=%s limit=%s got=%s pages=%s has_more=%s elapsed=%.2fs", topic_id, limit, len(dynamics), pages, has_more, elapsed)
         return dynamics
 
     async def find_target_reactions(
@@ -306,6 +355,10 @@ class BiliTopicClient:
 
 def _reply_mid(reply: dict[str, Any]) -> Any:
     return reply.get("mid") or reply.get("member", {}).get("mid")
+
+
+def _dynamic_key(dyn_item: dict[str, Any]) -> str:
+    return str(dyn_item.get("id_str") or dyn_item.get("id") or "")
 
 
 def _reply_rpid(reply: dict[str, Any]) -> str:

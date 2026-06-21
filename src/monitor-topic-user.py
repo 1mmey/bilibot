@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,33 @@ class TopicUserMonitor:
         self.target_uids = [int(uid) for uid in config.TARGET_UIDS]
         self.check_interval = int(config.CHECK_INTERVAL)
         self.request_delay = float(config.REQUEST_DELAY)
-        self.dynamic_limit = int(config.DYNAMIC_LIMIT)
+        self.dynamic_limit_base = max(1, int(config.DYNAMIC_LIMIT))
+        self.dynamic_limit = self.dynamic_limit_base
+        self.dynamic_limit_adaptive = bool(getattr(config, "ENABLE_ADAPTIVE_DYNAMIC_LIMIT", True))
+        self.dynamic_limit_max = max(
+            self.dynamic_limit_base,
+            int(getattr(config, "DYNAMIC_LIMIT_MAX", self.dynamic_limit_base * 3)),
+        )
+        self.dynamic_limit_step = max(1, int(getattr(config, "DYNAMIC_LIMIT_STEP", self.dynamic_limit_base)))
+        self.dynamic_limit_burst = min(
+            self.dynamic_limit_max,
+            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_BURST", self.dynamic_limit_base * 2))),
+        )
+        self.dynamic_limit_peak = min(
+            self.dynamic_limit_max,
+            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_PEAK", self.dynamic_limit_base * 2))),
+        )
+        self.dynamic_peak_hours = _normalize_hours(getattr(config, "DYNAMIC_PEAK_HOURS", []))
+        self.dynamic_expand_tail_age_minutes = max(0.0, float(getattr(config, "DYNAMIC_EXPAND_TAIL_AGE_MINUTES", 90)))
+        self.dynamic_shrink_tail_age_minutes = max(
+            self.dynamic_expand_tail_age_minutes,
+            float(getattr(config, "DYNAMIC_SHRINK_TAIL_AGE_MINUTES", 240)),
+        )
+        self.dynamic_limit_burst_rounds = max(1, int(getattr(config, "DYNAMIC_LIMIT_BURST_ROUNDS", 8)))
+        self.dynamic_limit_decay_rounds = max(1, int(getattr(config, "DYNAMIC_LIMIT_DECAY_ROUNDS", 6)))
+        self.dynamic_page_delay = max(0.0, float(getattr(config, "DYNAMIC_PAGE_DELAY", min(self.request_delay, 0.3))))
+        self.dynamic_limit_quiet_rounds = 0
+        self.dynamic_limit_burst_until_round = 0
         self.check_workers = max(1, int(getattr(config, "CHECK_WORKERS", 3)))
         self.max_reaction_pages = int(getattr(config, "MAX_REACTION_PAGES", 1))
         self.max_comment_pages = int(getattr(config, "MAX_COMMENT_PAGES", 1))
@@ -96,7 +123,8 @@ class TopicUserMonitor:
         logger.info("【第 %s 轮检查】开始", self.total_checks)
         await self._process_pending_notifications()
 
-        dynamics = await self.client.get_topic_latest_dynamics(self.topic_id, self.dynamic_limit)
+        dynamic_limit = self._select_dynamic_limit()
+        dynamics = await self.client.get_topic_latest_dynamics(self.topic_id, dynamic_limit, page_delay=self.dynamic_page_delay)
         await asyncio.sleep(self.request_delay)
 
         if not dynamics:
@@ -104,6 +132,12 @@ class TopicUserMonitor:
             return
 
         logger.info("本轮候选动态 ID: %s", ", ".join(_dynamic_id(item) for item in dynamics[:10]))
+        logger.info(
+            "本轮动态窗口: requested=%s got=%s tail_age=%s",
+            dynamic_limit,
+            len(dynamics),
+            _format_age_minutes(_oldest_dynamic_age_minutes(dynamics)),
+        )
 
         new_count = 0
         scan_started = time.time()
@@ -121,6 +155,8 @@ class TopicUserMonitor:
             if await self._handle_event(event):
                 new_count += 1
 
+        self._tune_dynamic_limit(dynamic_limit, dynamics, candidate_hit_count=len(events), new_count=new_count)
+
         elapsed = time.time() - check_start
         cred_usage = ", ".join(f"{name}:{count}" for name, count in self.cred_manager.get_stats())
         logger.info(
@@ -133,6 +169,95 @@ class TopicUserMonitor:
             self.archive.count(),
             cred_usage,
         )
+
+    def _select_dynamic_limit(self) -> int:
+        if not self.dynamic_limit_adaptive:
+            return self.dynamic_limit_base
+
+        floor = self._dynamic_limit_floor()
+        if self.dynamic_limit < floor:
+            old_limit = self.dynamic_limit
+            self.dynamic_limit = floor
+            logger.info("动态窗口升至保底值: %s -> %s", old_limit, self.dynamic_limit)
+        return min(self.dynamic_limit, self.dynamic_limit_max)
+
+    def _dynamic_limit_floor(self) -> int:
+        floor = self.dynamic_limit_base
+        if self._is_dynamic_peak_hour():
+            floor = max(floor, self.dynamic_limit_peak)
+        if self.total_checks <= self.dynamic_limit_burst_until_round:
+            floor = max(floor, self.dynamic_limit_burst)
+        return min(floor, self.dynamic_limit_max)
+
+    def _is_dynamic_peak_hour(self) -> bool:
+        if not self.dynamic_peak_hours:
+            return False
+        return int(now_china_time()[11:13]) in self.dynamic_peak_hours
+
+    def _tune_dynamic_limit(
+        self,
+        fetched_limit: int,
+        dynamics: list[dict[str, Any]],
+        candidate_hit_count: int,
+        new_count: int,
+    ) -> None:
+        if not self.dynamic_limit_adaptive:
+            return
+
+        tail_age = _oldest_dynamic_age_minutes(dynamics)
+        hit_pressure = candidate_hit_count > 0 or new_count > 0
+        feed_pressure = (
+            len(dynamics) >= fetched_limit
+            and tail_age is not None
+            and tail_age <= self.dynamic_expand_tail_age_minutes
+        )
+
+        if hit_pressure:
+            self.dynamic_limit_burst_until_round = self.total_checks + self.dynamic_limit_burst_rounds
+
+        target_limit = self.dynamic_limit
+        reasons: list[str] = []
+        if hit_pressure and target_limit < self.dynamic_limit_burst:
+            target_limit = self.dynamic_limit_burst
+            reasons.append("目标用户命中")
+        if feed_pressure:
+            target_limit = max(target_limit, min(self.dynamic_limit_max, self.dynamic_limit + self.dynamic_limit_step))
+            reasons.append(f"尾部覆盖仅{_format_age_minutes(tail_age)}")
+
+        if target_limit > self.dynamic_limit:
+            old_limit = self.dynamic_limit
+            self.dynamic_limit = min(target_limit, self.dynamic_limit_max)
+            self.dynamic_limit_quiet_rounds = 0
+            logger.info(
+                "动态窗口扩大: %s -> %s | reason=%s | tail_age=%s | hits=%s new=%s",
+                old_limit,
+                self.dynamic_limit,
+                ",".join(reasons),
+                _format_age_minutes(tail_age),
+                candidate_hit_count,
+                new_count,
+            )
+            return
+
+        floor = self._dynamic_limit_floor()
+        can_shrink = self.dynamic_limit > floor and (tail_age is None or tail_age >= self.dynamic_shrink_tail_age_minutes)
+        if can_shrink:
+            self.dynamic_limit_quiet_rounds += 1
+            if self.dynamic_limit_quiet_rounds >= self.dynamic_limit_decay_rounds:
+                old_limit = self.dynamic_limit
+                self.dynamic_limit = max(floor, self.dynamic_limit - self.dynamic_limit_step)
+                self.dynamic_limit_quiet_rounds = 0
+                logger.info(
+                    "动态窗口回落: %s -> %s | tail_age=%s | quiet_rounds=%s",
+                    old_limit,
+                    self.dynamic_limit,
+                    _format_age_minutes(tail_age),
+                    self.dynamic_limit_decay_rounds,
+                )
+            return
+
+        if feed_pressure or hit_pressure:
+            self.dynamic_limit_quiet_rounds = 0
 
     async def _scan_dynamics(self, dynamics: list[dict[str, Any]]) -> list[dict[str, Any]]:
         total = len(dynamics)
@@ -471,12 +596,23 @@ class TopicUserMonitor:
         logger.info("目标用户 UID: %s", self.target_uids)
         logger.info("检查间隔: %s 秒 | 请求延迟: %s 秒", self.check_interval, self.request_delay)
         logger.info(
-            "每轮动态数: %s | 并发 worker: %s | 互动页预算: %s | 评论页预算: %s | 子评论页预算: %s",
-            self.dynamic_limit,
+            "基础动态窗口: %s | 并发 worker: %s | 互动页预算: %s | 评论页预算: %s | 子评论页预算: %s",
+            self.dynamic_limit_base,
             self.check_workers,
             self.max_reaction_pages,
             self.max_comment_pages,
             self.max_sub_comment_pages,
+        )
+        logger.info(
+            "动态窗口自适应: %s | max=%s | step=%s | burst=%s | peak=%s | peak_hours=%s | expand_tail<=%.0fmin | shrink_tail>=%.0fmin",
+            "启用" if self.dynamic_limit_adaptive else "禁用",
+            self.dynamic_limit_max,
+            self.dynamic_limit_step,
+            self.dynamic_limit_burst,
+            self.dynamic_limit_peak,
+            sorted(self.dynamic_peak_hours),
+            self.dynamic_expand_tail_age_minutes,
+            self.dynamic_shrink_tail_age_minutes,
         )
         logger.info("凭据数量: %s | 多账号轮询: %s", len(self.cred_manager.credentials), "启用" if config.USE_MULTI_CREDENTIAL else "禁用")
         logger.info("OneBot 推送: %s | 类型: %s | 目标: %s", "启用" if config.ENABLE_ONEBOT else "禁用", config.ONEBOT_TARGET_TYPE, config.ONEBOT_TARGET_ID)
@@ -556,6 +692,83 @@ def base_event(context: dict[str, Any], topic_id: int) -> dict[str, Any]:
             "forward": context["stat_forward"],
         },
     }
+
+
+def _normalize_hours(value: Any) -> set[int]:
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        parts: list[Any] = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (int, float)):
+        parts = [value]
+    else:
+        try:
+            parts = list(value)
+        except TypeError:
+            parts = []
+
+    hours: set[int] = set()
+    for part in parts:
+        try:
+            hour = int(part)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= hour <= 23:
+            hours.add(hour)
+    return hours
+
+
+def _oldest_dynamic_age_minutes(dynamics: list[dict[str, Any]]) -> float | None:
+    if not dynamics:
+        return None
+    context = extract_dynamic_context(dynamics[-1])
+    return _dynamic_age_minutes(context)
+
+
+def _dynamic_age_minutes(context: dict[str, Any]) -> float | None:
+    pub_ts = context.get("pub_ts")
+    try:
+        timestamp = float(pub_ts)
+        if timestamp > 10_000_000_000:
+            timestamp = timestamp / 1000
+        if timestamp > 0:
+            return max(0.0, (time.time() - timestamp) / 60)
+    except (TypeError, ValueError):
+        pass
+    return _relative_age_minutes(str(context.get("pub_time") or ""))
+
+
+def _relative_age_minutes(value: str) -> float | None:
+    text = value.strip()
+    if not text:
+        return None
+    if "刚刚" in text:
+        return 0.0
+    match = re_search_int(r"(\d+)\s*分钟前", text)
+    if match is not None:
+        return float(match)
+    match = re_search_int(r"(\d+)\s*小时前", text)
+    if match is not None:
+        return float(match * 60)
+    match = re_search_int(r"(\d+)\s*天前", text)
+    if match is not None:
+        return float(match * 1440)
+    return None
+
+
+def re_search_int(pattern: str, text: str) -> int | None:
+    match = re.search(pattern, text)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _format_age_minutes(value: float | None) -> str:
+    if value is None:
+        return "unknown"
+    if value < 60:
+        return f"{value:.0f}min"
+    return f"{value / 60:.1f}h"
 
 
 def format_event_message(event: dict[str, Any]) -> str:
