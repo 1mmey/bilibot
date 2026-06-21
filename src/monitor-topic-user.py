@@ -38,6 +38,8 @@ class TopicUserMonitor:
         self.check_workers = max(1, int(getattr(config, "CHECK_WORKERS", 3)))
         self.max_reaction_pages = int(getattr(config, "MAX_REACTION_PAGES", 1))
         self.max_comment_pages = int(getattr(config, "MAX_COMMENT_PAGES", 1))
+        self.max_sub_comment_pages = int(getattr(config, "MAX_SUB_COMMENT_PAGES", 1))
+        self.sub_comment_page_size = int(getattr(config, "SUB_COMMENT_PAGE_SIZE", 10))
 
         self.cred_manager = CredentialManager(
             config.CREDENTIALS_DIR,
@@ -56,6 +58,11 @@ class TopicUserMonitor:
         )
         self.comment_screenshot_enabled = bool(getattr(config, "ENABLE_COMMENT_SCREENSHOT", True))
         self.notification_retry_limit = int(getattr(config, "NOTIFICATION_RETRY_LIMIT_PER_ROUND", 5))
+        self.screenshot_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "SCREENSHOT_WORKERS", 1))))
+        self.notification_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "NOTIFICATION_WORKERS", 3))))
+        self.notification_tasks: set[asyncio.Task[None]] = set()
+        self.active_notification_outbox_ids: set[int] = set()
+        self.pending_screenshot_outbox_ids: set[int] = set()
 
         self.total_checks = 0
         self.total_found = 0
@@ -220,6 +227,8 @@ class TopicUserMonitor:
                 credential=credential,
                 cred_name=cred_name,
                 max_pages=self.max_comment_pages,
+                max_sub_pages=self.max_sub_comment_pages,
+                sub_page_size=self.sub_comment_page_size,
                 page_delay=self.request_delay,
             )
             logger.debug("评论检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), comment_stats)
@@ -287,13 +296,16 @@ class TopicUserMonitor:
             "event_id": f"topic:{self.topic_id}:dynamic:{context['dynamic_id']}:uid:{uid}:comment:{comment_id}",
             "event_type": "comment",
             "comment_id": comment_id,
+            "comment_level": comment_event.get("comment_level") or "root",
+            "root_comment_id": comment_event.get("root_comment_id") or "",
+            "parent_comment_id": comment_event.get("parent_comment_id") or "",
             "target_uid": uid,
             "target_name": comment_event.get("target_name") or "",
             "commented_at": comment_event.get("commented_at") or discovered_at,
             "discovered_at": discovered_at,
             "comment_text": comment_event.get("content") or "",
             "content": comment_event.get("content") or "",
-            "evidence": "评论区命中目标用户评论",
+            "evidence": "评论区命中目标用户子评论" if comment_event.get("comment_level") == "sub" else "评论区命中目标用户评论",
             "raw": comment_event.get("raw", {}),
         }
 
@@ -302,10 +314,6 @@ class TopicUserMonitor:
         if event_id in self.recent_event_ids or self.archive.has_event(event_id):
             logger.debug("活动已处理，跳过: %s", event_id)
             return False
-
-        screenshot_path = await self._maybe_capture_comment_screenshot(event)
-        if screenshot_path:
-            event["screenshot_path"] = str(screenshot_path)
 
         if not self.archive.append_event(event):
             logger.debug("活动已被 SQLite 留档，跳过推送: %s", event_id)
@@ -325,11 +333,20 @@ class TopicUserMonitor:
         )
         message = format_event_message(event)
         event_table = event_table_for(event)
-        outbox_id = self.archive.enqueue_notification(event_table, event_id, message, str(screenshot_path or ""))
+        planned_image_path = ""
+        if self._should_capture_comment_screenshot(event):
+            planned_image_path = str(self._comment_screenshot_output_path(event))
+
+        outbox_id = self.archive.enqueue_notification(event_table, event_id, message, planned_image_path)
         if outbox_id:
-            record = self.archive.get_notification(event_table, event_id)
-            if record:
-                await self._send_notification_record(record)
+            if planned_image_path:
+                self.pending_screenshot_outbox_ids.add(outbox_id)
+                self._schedule_notification_task(
+                    self._capture_and_send_comment_notification(dict(event), event_table, event_id, outbox_id),
+                    event_id,
+                )
+            else:
+                self._schedule_notification_task(self._send_queued_notification(event_table, event_id), event_id)
         return True
 
     async def _process_pending_notifications(self) -> None:
@@ -337,18 +354,86 @@ class TopicUserMonitor:
         if not records:
             return
 
-        logger.info("开始补发待通知: count=%s", len(records))
+        logger.info("调度补发待通知: count=%s", len(records))
         for record in records:
+            self._schedule_notification_task(self._send_notification_record(record), str(record["event_id"]))
+
+    def _schedule_notification_task(self, coro: Any, event_id: str) -> None:
+        task = asyncio.create_task(coro)
+        self.notification_tasks.add(task)
+
+        def _cleanup(done: asyncio.Task[None]) -> None:
+            self.notification_tasks.discard(done)
+            try:
+                done.result()
+            except asyncio.CancelledError:
+                logger.debug("通知任务已取消: event_id=%s", event_id)
+            except Exception as exc:
+                logger.warning("通知任务异常: event_id=%s error=%s", event_id, exc, exc_info=True)
+
+        task.add_done_callback(_cleanup)
+
+    async def _send_queued_notification(self, event_table: str, event_id: str) -> None:
+        record = self.archive.get_notification(event_table, event_id)
+        if record:
+            await self._send_notification_record(record)
+
+    async def _capture_and_send_comment_notification(
+        self,
+        event: dict[str, Any],
+        event_table: str,
+        event_id: str,
+        outbox_id: int,
+    ) -> None:
+        screenshot_path: Path | None = None
+        try:
+            async with self.screenshot_semaphore:
+                screenshot_path = await self._maybe_capture_comment_screenshot(event)
+
+            if screenshot_path:
+                event["screenshot_path"] = str(screenshot_path)
+                self.archive.update_comment_screenshot_path(event_id, str(screenshot_path))
+                self.archive.update_notification_image_path(outbox_id, str(screenshot_path))
+            else:
+                self.archive.update_notification_image_path(outbox_id, "")
+        finally:
+            self.pending_screenshot_outbox_ids.discard(outbox_id)
+
+        record = self.archive.get_notification(event_table, event_id)
+        if record:
             await self._send_notification_record(record)
 
     async def _send_notification_record(self, record: dict[str, Any]) -> None:
         outbox_id = int(record["outbox_id"])
-        image_path = record.get("image_path") or None
-        result = await self.notifier.send(str(record["message"]), image_path=image_path)
-        if result:
-            self.archive.mark_notification_sent(outbox_id, now_china_time(), result.message_id)
+        if outbox_id in self.active_notification_outbox_ids:
+            logger.debug("通知已在发送中，跳过重复调度: outbox_id=%s", outbox_id)
             return
-        self.archive.mark_notification_failed(outbox_id, result.error or "OneBot 推送失败", now_china_time())
+        if outbox_id in self.pending_screenshot_outbox_ids:
+            logger.debug("通知截图仍在生成，跳过本次补发: outbox_id=%s", outbox_id)
+            return
+
+        self.active_notification_outbox_ids.add(outbox_id)
+        try:
+            image_path = record.get("image_path") or None
+            if image_path and not Path(image_path).exists():
+                self.archive.mark_notification_failed(outbox_id, f"截图文件尚未生成: {image_path}", now_china_time())
+                logger.info("通知图片尚未生成，延后发送: outbox_id=%s image=%s", outbox_id, image_path)
+                return
+
+            async with self.notification_semaphore:
+                result = await self.notifier.send(str(record["message"]), image_path=image_path)
+            if result:
+                self.archive.mark_notification_sent(outbox_id, now_china_time(), result.message_id)
+                return
+            self.archive.mark_notification_failed(outbox_id, result.error or "OneBot 推送失败", now_china_time())
+        finally:
+            self.active_notification_outbox_ids.discard(outbox_id)
+
+    def _should_capture_comment_screenshot(self, event: dict[str, Any]) -> bool:
+        return bool(event.get("event_type") == "comment" and self.comment_screenshot_enabled)
+
+    def _comment_screenshot_output_path(self, event: dict[str, Any]) -> Path:
+        return screenshot_path_for_event(config.SCREENSHOT_DIR, str(event["event_id"]))
 
     async def _maybe_capture_comment_screenshot(self, event: dict[str, Any]) -> Path | None:
         if event.get("event_type") != "comment" or not self.comment_screenshot_enabled:
@@ -361,13 +446,14 @@ class TopicUserMonitor:
             else:
                 credential_file = first_credential_file(config.CREDENTIALS_DIR)
 
-            output_path = screenshot_path_for_event(config.SCREENSHOT_DIR, str(event["event_id"]))
+            output_path = self._comment_screenshot_output_path(event)
             result = await capture_comment_screenshot(
                 dynamic_url=str(event["dynamic_url"]),
                 comment_text=str(event.get("content") or ""),
                 output_path=output_path,
                 credential_file=credential_file,
                 comment_id=str(event.get("raw", {}).get("rpid") or ""),
+                comment_level=str(event.get("comment_level") or ""),
                 viewport_width=int(getattr(config, "SCREENSHOT_VIEWPORT_WIDTH", 1000)),
                 viewport_height=int(getattr(config, "SCREENSHOT_VIEWPORT_HEIGHT", 1400)),
                 device_scale_factor=int(getattr(config, "SCREENSHOT_DEVICE_SCALE_FACTOR", 2)),
@@ -385,11 +471,12 @@ class TopicUserMonitor:
         logger.info("目标用户 UID: %s", self.target_uids)
         logger.info("检查间隔: %s 秒 | 请求延迟: %s 秒", self.check_interval, self.request_delay)
         logger.info(
-            "每轮动态数: %s | 并发 worker: %s | 互动页预算: %s | 评论页预算: %s",
+            "每轮动态数: %s | 并发 worker: %s | 互动页预算: %s | 评论页预算: %s | 子评论页预算: %s",
             self.dynamic_limit,
             self.check_workers,
             self.max_reaction_pages,
             self.max_comment_pages,
+            self.max_sub_comment_pages,
         )
         logger.info("凭据数量: %s | 多账号轮询: %s", len(self.cred_manager.credentials), "启用" if config.USE_MULTI_CREDENTIAL else "禁用")
         logger.info("OneBot 推送: %s | 类型: %s | 目标: %s", "启用" if config.ENABLE_ONEBOT else "禁用", config.ONEBOT_TARGET_TYPE, config.ONEBOT_TARGET_ID)
@@ -473,35 +560,16 @@ def base_event(context: dict[str, Any], topic_id: int) -> dict[str, Any]:
 
 def format_event_message(event: dict[str, Any]) -> str:
     label = EVENT_LABELS.get(event["event_type"], str(event["event_type"]))
+    dynamic_text = str(event.get("dynamic_text") or event.get("content") or "(无正文摘要)")
     lines = [
-        f"[B站话题监控] {label}",
-        f"目标用户: {event.get('target_name') or event['target_uid']} (UID: {event['target_uid']})",
+        f"[星家动态] {label}",
+        f"动态作者: {event.get('dynamic_author_name') or '-'}",
+        f"动态内容: {_clip(dynamic_text, 50)}",
     ]
     if event.get("event_type") == "comment":
-        lines.extend(
-            [
-                f"评论时间: {event.get('commented_at')}",
-                f"发现时间: {event.get('discovered_at')}",
-                f"动态ID: {event['dynamic_id']}",
-                f"动态作者: {event.get('dynamic_author_name')} (UID: {event.get('dynamic_author_mid')})",
-                f"动态发布时间: {event.get('dynamic_pub_time') or event.get('dynamic_pub_ts')}",
-                f"评论内容: {_clip(str(event.get('comment_text') or event.get('content') or ''), 220)}",
-                f"链接: {event.get('dynamic_url')}",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                f"发现时间: {event.get('discovered_at')}",
-                f"动态ID: {event['dynamic_id']}",
-                f"动态作者: {event.get('dynamic_author_name')} (UID: {event.get('dynamic_author_mid')})",
-                f"动态发布时间: {event.get('dynamic_pub_time') or event.get('dynamic_pub_ts')}",
-                f"动态内容: {_clip(str(event.get('content') or ''), 220)}",
-                f"链接: {event.get('dynamic_url')}",
-            ]
-        )
-        if event.get("action_desc"):
-            lines.insert(3, f"互动信息: {event.get('action_desc')}")
+        comment_text = str(event.get("comment_text") or event.get("content") or "")
+        lines.append(f"评论内容: {_clip(comment_text, 80)}")
+    lines.append(f"链接: {event.get('dynamic_url') or '-'}")
     return "\n".join(lines)
 
 

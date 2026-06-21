@@ -4,6 +4,9 @@
 credentials/
 *.json
 
+# 本地配置
+src/config.py
+
 # 日志文件
 logs/
 *.log

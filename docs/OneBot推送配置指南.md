@@ -38,7 +38,19 @@ https://napneko.github.io/zh-CN/
 
 ### 3. 配置监控脚本
 
-编辑 `src/config.py`：
+如果还没有本地配置，先从模板复制：
+
+```bash
+copy src\config.example.py src\config.py
+```
+
+Linux / macOS：
+
+```bash
+cp src/config.example.py src/config.py
+```
+
+然后编辑 `src/config.py`：
 
 ```python
 # OneBot (NapCat) 推送配置

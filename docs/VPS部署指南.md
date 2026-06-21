@@ -9,10 +9,10 @@
 
 ## 上传项目
 
-本地打包时不要包含日志、缓存和敏感凭据以外的临时文件。凭据需要部署时单独确认权限。
+本地打包时不要包含 `src/config.py`、日志、缓存和敏感凭据。凭据和配置需要部署时单独确认权限。
 
 ```bash
-tar czf biliapi-monitor.tar.gz src docs requirements.txt README.md credentials
+git archive --format=tar.gz -o biliapi-monitor.tar.gz HEAD
 scp biliapi-monitor.tar.gz vps:/tmp/
 ```
 
@@ -36,9 +36,10 @@ sudo -u biliapi .venv/bin/playwright install chromium
 
 ## 配置监控
 
-编辑配置：
+先从模板生成本地配置，再编辑配置：
 
 ```bash
+sudo -u biliapi cp /opt/biliapi-monitor/src/config.example.py /opt/biliapi-monitor/src/config.py
 sudo -u biliapi nano /opt/biliapi-monitor/src/config.py
 ```
 
@@ -54,9 +55,12 @@ DYNAMIC_LIMIT = 20
 CHECK_WORKERS = 3
 MAX_REACTION_PAGES = 1
 MAX_COMMENT_PAGES = 1
+MAX_SUB_COMMENT_PAGES = 1
+SUB_COMMENT_PAGE_SIZE = 10
 USE_MULTI_CREDENTIAL = True
 
 ENABLE_COMMENT_SCREENSHOT = True
+SCREENSHOT_WORKERS = 1
 SCREENSHOT_DIR = PROJECT_ROOT / "screenshots"
 ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 
@@ -65,6 +69,7 @@ ONEBOT_HTTP_URL = "http://127.0.0.1:3000"
 ONEBOT_ACCESS_TOKEN = ""
 ONEBOT_TARGET_TYPE = "private"
 ONEBOT_TARGET_ID = 123456789
+NOTIFICATION_WORKERS = 3
 NOTIFICATION_RETRY_LIMIT_PER_ROUND = 5
 ```
 

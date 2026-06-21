@@ -52,6 +52,7 @@ async def capture_comment_screenshot(
     output_path: str | Path,
     credential_file: str | Path,
     comment_id: str = "",
+    comment_level: str = "",
     viewport_width: int = 1000,
     viewport_height: int = 1400,
     device_scale_factor: int = 2,
@@ -79,7 +80,7 @@ async def capture_comment_screenshot(
         await apply_screenshot_styles(page)
         await prepare_comment_view(page)
 
-        element = await find_comment_element(page, text_probe, comment_id)
+        element = await find_comment_element(page, text_probe, comment_id, comment_level=comment_level)
         if element:
             await screenshot_comment_container(page, element, output)
             logger.info("评论截图成功: %s", output)
@@ -121,12 +122,17 @@ async def prepare_comment_view(page: Any) -> None:
         await page.wait_for_timeout(800)
 
 
-async def find_comment_element(page: Any, text_probe: str, comment_id: str = "") -> Any | None:
+async def find_comment_element(page: Any, text_probe: str, comment_id: str = "", comment_level: str = "") -> Any | None:
     selectors = [
         "bili-comment-renderer#comment",
         "bili-comment-reply-renderer",
         "bili-comment-thread-renderer",
     ]
+
+    if comment_level == "sub" and (text_probe or comment_id):
+        element = await find_comment_element_after_expansion(page, text_probe, comment_id, selectors, comment_level=comment_level)
+        if element:
+            return element
 
     if comment_id:
         for selector in selectors:
@@ -141,6 +147,11 @@ async def find_comment_element(page: Any, text_probe: str, comment_id: str = "")
                 return element
 
     if text_probe or comment_id:
+        element = await find_comment_element_after_expansion(page, text_probe, comment_id, selectors, comment_level=comment_level)
+        if element:
+            return element
+
+    if text_probe or comment_id:
         return None
 
     for selector in selectors + [".comment-wrap", ".bili-comment-container"]:
@@ -153,6 +164,136 @@ async def find_comment_element(page: Any, text_probe: str, comment_id: str = "")
         except Exception:
             continue
     return None
+
+
+async def find_comment_element_after_expansion(
+    page: Any,
+    text_probe: str,
+    comment_id: str,
+    selectors: list[str],
+    comment_level: str = "",
+) -> Any | None:
+    for attempt in range(10):
+        if attempt == 0 and comment_level == "sub":
+            clicked = await expand_comment_replies(page, text_probe)
+            if clicked:
+                await page.wait_for_timeout(700)
+
+        if text_probe:
+            search_rounds = 2 if comment_level == "sub" else 4
+            element = await find_visible_comment_host_by_text(page, text_probe, max_rounds=search_rounds)
+            if element:
+                return element
+
+        if comment_id and (comment_level != "sub" or not text_probe):
+            for selector in selectors:
+                element = await find_css_container_by_comment_id(page, selector, comment_id)
+                if element:
+                    return element
+
+        clicked = await expand_comment_replies(page, text_probe)
+        if clicked:
+            await page.wait_for_timeout(900)
+        else:
+            scroll_delta = 600 if attempt < 6 or comment_level == "sub" else -350
+            await page.mouse.wheel(0, scroll_delta)
+            await page.wait_for_timeout(700)
+    return None
+
+
+async def find_visible_comment_host_by_text(page: Any, text_probe: str, max_rounds: int = 4) -> Any | None:
+    if not text_probe:
+        return None
+
+    locator = page.get_by_text(text_probe, exact=False)
+    for _ in range(max(1, max_rounds)):
+        try:
+            count = min(await locator.count(), 20)
+        except Exception:
+            count = 0
+
+        for index in range(count):
+            try:
+                candidate = locator.nth(index)
+                handle = await candidate.element_handle(timeout=900)
+                host = await nearest_comment_host(handle)
+                if host and await usable_element(host):
+                    await center_element(page, host)
+                    return host
+            except Exception:
+                continue
+
+        await page.mouse.wheel(0, 500)
+        await page.wait_for_timeout(700)
+    return None
+
+
+async def nearest_comment_host(element: Any | None) -> Any | None:
+    if not element:
+        return None
+    try:
+        host_handle = await element.evaluate_handle(
+            """
+            (node) => {
+              const composedParent = (element) => {
+                if (!element) return null;
+                if (element.parentElement) return element.parentElement;
+                const root = element.getRootNode && element.getRootNode();
+                return root && root.host ? root.host : null;
+              };
+
+              let current = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+              while (current) {
+                const tag = String(current.tagName || '').toLowerCase();
+                if (
+                  tag === 'bili-comment-reply-renderer' ||
+                  tag === 'bili-comment-renderer' ||
+                  tag === 'bili-comment-thread-renderer'
+                ) {
+                  return current;
+                }
+                current = composedParent(current);
+              }
+              return null;
+            }
+            """
+        )
+        return host_handle.as_element()
+    except Exception:
+        logger.debug("查找评论宿主容器失败", exc_info=True)
+        return None
+
+
+async def expand_comment_replies(page: Any, text_probe: str = "") -> int:
+    patterns = [
+        re.compile(r"共\s*\d+\s*条回复"),
+        re.compile(r"展开.*回复"),
+        re.compile(r"更多回复"),
+        re.compile(r"点击查看"),
+    ]
+    clicked = 0
+    for pattern in patterns:
+        locator = page.get_by_text(pattern, exact=False)
+        try:
+            count = min(await locator.count(), 12)
+        except Exception:
+            count = 0
+
+        for index in range(count):
+            try:
+                candidate = locator.nth(index)
+                label = normalize_text(await candidate.inner_text(timeout=500))
+                if text_probe and text_probe in label:
+                    continue
+                box = await candidate.bounding_box(timeout=500)
+                if not box or box.get("width", 0) < 5 or box.get("height", 0) < 5:
+                    continue
+                await candidate.click(timeout=900)
+                clicked += 1
+                await page.wait_for_timeout(500)
+            except Exception:
+                continue
+    return clicked
 
 
 async def find_css_container_by_text(page: Any, selector: str, text_probe: str) -> Any | None:
@@ -358,6 +499,7 @@ async def screenshot_comment_container(page: Any, element: Any, output: Path) ->
     await center_element(page, element)
     await hide_page_overlays(page, element)
     await wait_for_fonts(page)
+    await wait_for_element_images(element)
 
     box = await element.bounding_box()
     if box:
@@ -371,11 +513,13 @@ async def screenshot_comment_container(page: Any, element: Any, output: Path) ->
         viewport = page.viewport_size or {}
         viewport_width = float(viewport.get("width") or 1000)
         viewport_height = float(viewport.get("height") or 1400)
-        padding = 8
-        x = max(0, float(box["x"]) - padding)
-        y = max(0, float(box["y"]) - padding)
-        width = min(float(box["width"]) + padding * 2, 860, viewport_width - x)
-        height = min(float(box["height"]) + padding * 2, viewport_height - y)
+        tag_name = await element_tag_name(element)
+        padding_x = 6 if tag_name == "bili-comment-reply-renderer" else 8
+        padding_y = 0 if tag_name == "bili-comment-reply-renderer" else 8
+        x = max(0, float(box["x"]) - padding_x)
+        y = max(0, float(box["y"]) - padding_y)
+        width = min(float(box["width"]) + padding_x * 2, 860, viewport_width - x)
+        height = min(float(box["height"]) + padding_y * 2, viewport_height - y)
         if width >= 220 and height >= 40:
             await page.screenshot(
                 path=str(output),
@@ -385,6 +529,47 @@ async def screenshot_comment_container(page: Any, element: Any, output: Path) ->
             return
 
     await element.screenshot(path=str(output), animations="disabled")
+
+
+async def wait_for_element_images(element: Any) -> None:
+    try:
+        await element.evaluate(
+            """
+            async (host) => {
+              const images = [];
+              const walk = (node) => {
+                if (!node) return;
+                if (node.nodeType === Node.ELEMENT_NODE) {
+                  const element = node;
+                  if (element.tagName === 'IMG') images.push(element);
+                  if (element.shadowRoot) walk(element.shadowRoot);
+                }
+                for (const child of node.childNodes || []) walk(child);
+              };
+              walk(host);
+
+              await Promise.all(images.map((image) => new Promise((resolve) => {
+                if (image.complete && image.naturalWidth > 0) {
+                  resolve();
+                  return;
+                }
+                const finish = () => resolve();
+                image.addEventListener('load', finish, { once: true });
+                image.addEventListener('error', finish, { once: true });
+                setTimeout(finish, 3000);
+              })));
+            }
+            """
+        )
+    except Exception:
+        logger.debug("等待评论图片加载失败，继续截图", exc_info=True)
+
+
+async def element_tag_name(element: Any) -> str:
+    try:
+        return str(await element.evaluate("(node) => String(node.tagName || '').toLowerCase()"))
+    except Exception:
+        return ""
 
 
 async def center_element(page: Any, element: Any) -> None:
@@ -424,6 +609,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("dynamic_url")
     parser.add_argument("--comment", default="", help="用于定位评论的文本片段")
     parser.add_argument("--comment-id", default="", help="评论 rpid，用于辅助定位")
+    parser.add_argument("--comment-level", default="", help="评论层级: root 或 sub")
     parser.add_argument("--credential", required=True, help="B站凭据 JSON 文件")
     parser.add_argument("--out", required=True, help="输出图片路径")
     return parser.parse_args()
@@ -431,7 +617,14 @@ def parse_args() -> argparse.Namespace:
 
 async def async_main() -> None:
     args = parse_args()
-    await capture_comment_screenshot(args.dynamic_url, args.comment, args.out, args.credential, comment_id=args.comment_id)
+    await capture_comment_screenshot(
+        args.dynamic_url,
+        args.comment,
+        args.out,
+        args.credential,
+        comment_id=args.comment_id,
+        comment_level=args.comment_level,
+    )
 
 
 if __name__ == "__main__":

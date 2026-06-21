@@ -1,5 +1,5 @@
 """
-配置文件 - 监控参数设置
+配置模板 - 复制为 src/config.py 后按本地环境修改。
 """
 
 from pathlib import Path
@@ -9,7 +9,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 # 话题监控配置
 TOPIC_ID = 66066  # 话题ID
-TARGET_UIDS = [266679392]  # 目标用户UID列表（支持多个）
+TARGET_UIDS = [123456789]  # 目标用户UID列表（支持多个）
 
 # 监控参数
 CHECK_INTERVAL = 5  # 每轮结束后的等待时间（秒）
@@ -19,6 +19,8 @@ USE_MULTI_CREDENTIAL = True  # 是否启用多账号轮询
 CHECK_WORKERS = 3  # 同时检查的动态数量
 MAX_REACTION_PAGES = 1  # 单条动态最多检查的互动页数
 MAX_COMMENT_PAGES = 1  # 单条动态最多检查的评论页数
+MAX_SUB_COMMENT_PAGES = 1  # 每条一级评论最多检查的子评论页数
+SUB_COMMENT_PAGE_SIZE = 10  # 子评论每页条数，B站接口最大通常为20
 
 # 文件路径
 LOG_FILE = PROJECT_ROOT / "logs" / "monitor_log.txt"
@@ -28,6 +30,7 @@ ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 
 # 评论截图配置
 ENABLE_COMMENT_SCREENSHOT = True  # 评论命中时截图并随 QQ 推送
+SCREENSHOT_WORKERS = 1  # 同时执行的评论截图任务数，建议保持为 1
 SCREENSHOT_DIR = PROJECT_ROOT / "screenshots"
 SCREENSHOT_CREDENTIAL_FILE = ""  # 留空时自动使用 credentials/ 下第一个凭据
 SCREENSHOT_VIEWPORT_WIDTH = 1000
@@ -36,9 +39,10 @@ SCREENSHOT_DEVICE_SCALE_FACTOR = 2
 SCREENSHOT_TIMEOUT_MS = 20000
 
 # OneBot (NapCat) 推送配置
-ENABLE_ONEBOT = True  # 是否启用OneBot推送
+ENABLE_ONEBOT = False  # 是否启用OneBot推送
 ONEBOT_HTTP_URL = "http://localhost:3000"  # OneBot HTTP API地址
 ONEBOT_ACCESS_TOKEN = ""  # OneBot访问令牌，未设置secret时留空
 ONEBOT_TARGET_TYPE = "private"  # 推送类型: private(私聊) 或 group(群聊)
-ONEBOT_TARGET_ID = 123456789  # 目标QQ号或群号
+ONEBOT_TARGET_ID = 0  # 目标QQ号或群号
+NOTIFICATION_WORKERS = 3  # 同时执行的 OneBot 发送任务数
 NOTIFICATION_RETRY_LIMIT_PER_ROUND = 5  # 每轮最多补发的失败/待发送通知数

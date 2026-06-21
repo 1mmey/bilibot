@@ -167,6 +167,21 @@ class ActivityArchive:
             ).fetchone()
         return dict(row) if row else None
 
+    def update_notification_image_path(self, outbox_id: int, image_path: str) -> None:
+        now = now_china_time()
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE notification_outbox
+                    SET image_path = ?,
+                        updated_at = ?
+                    WHERE outbox_id = ?
+                    """,
+                    (_as_text(image_path), now, int(outbox_id)),
+                )
+        logger.debug("通知图片路径已更新: outbox_id=%s image=%s", outbox_id, bool(image_path))
+
     def get_pending_notifications(self, limit: int = 10) -> list[dict[str, Any]]:
         now = now_china_time()
         with closing(self._connect()) as conn:
@@ -262,6 +277,19 @@ class ActivityArchive:
             next_attempt_at,
             _clip_error(error),
         )
+
+    def update_comment_screenshot_path(self, event_id: str, screenshot_path: str) -> None:
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE comment_events
+                    SET screenshot_path = ?
+                    WHERE event_id = ?
+                    """,
+                    (_as_text(screenshot_path), _as_text(event_id)),
+                )
+        logger.debug("评论截图路径已更新: event_id=%s image=%s", event_id, bool(screenshot_path))
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)

@@ -137,13 +137,20 @@ class BiliTopicClient:
         cred_name: str,
         max_pages: int,
         page_delay: float,
+        max_sub_pages: int = 0,
+        sub_page_size: int = 10,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         start_time = time.time()
         dyn = dynamic.Dynamic(int(dyn_id), credential=credential)
         target_uids_str = {str(uid) for uid in target_uids}
         events: list[dict[str, Any]] = []
+        seen_comment_ids: set[str] = set()
         pages_fetched = 0
         replies_scanned = 0
+        inline_sub_replies_scanned = 0
+        sub_roots_checked = 0
+        sub_pages_fetched = 0
+        sub_replies_scanned = 0
 
         rid_str, comment_type = await self._get_comment_meta(dyn, dyn_id)
         if not rid_str or not comment_type:
@@ -157,10 +164,13 @@ class BiliTopicClient:
                 "comment_type": comment_type,
             }
 
+        comment_resource_type = comment.CommentResourceType(int(comment_type))
+        sub_page_size = min(max(1, int(sub_page_size)), 20)
+
         for page_index in range(1, max_pages + 1):
             comments_data = await comment.get_comments(
                 oid=int(rid_str),
-                type_=comment.CommentResourceType(int(comment_type)),
+                type_=comment_resource_type,
                 page_index=page_index,
                 credential=credential,
             )
@@ -179,26 +189,69 @@ class BiliTopicClient:
             )
 
             for reply in replies:
-                mid = _reply_mid(reply)
-                if str(mid) not in target_uids_str:
+                root_rpid = _reply_rpid(reply)
+                _append_target_comment_event(
+                    events,
+                    seen_comment_ids,
+                    reply,
+                    target_uids_str,
+                    comment_level="root",
+                    root_rpid=root_rpid,
+                )
+
+                inline_sub_replies = reply.get("replies") or []
+                inline_sub_replies_scanned += len(inline_sub_replies)
+                for sub_reply in inline_sub_replies:
+                    _append_target_comment_event(
+                        events,
+                        seen_comment_ids,
+                        sub_reply,
+                        target_uids_str,
+                        comment_level="sub",
+                        root_rpid=root_rpid,
+                    )
+
+                if max_sub_pages <= 0 or not root_rpid or not _has_sub_replies(reply, inline_sub_replies):
                     continue
 
-                content = reply.get("content", {}).get("message", "")
-                ctime = reply.get("ctime")
-                events.append(
-                    {
-                        "target_uid": int(mid),
-                        "target_name": reply.get("member", {}).get("uname") or "",
-                        "event_type": "comment",
-                        "comment_id": reply.get("rpid_str") or reply.get("rpid") or "",
-                        "commented_at": _format_timestamp(ctime) if ctime else "",
-                        "content": content,
-                        "raw": {
-                            "rpid": reply.get("rpid_str") or reply.get("rpid"),
-                            "ctime": ctime,
-                        },
-                    }
+                sub_roots_checked += 1
+                sub_comment = comment.Comment(
+                    oid=int(rid_str),
+                    type_=comment_resource_type,
+                    rpid=int(root_rpid),
+                    credential=credential,
                 )
+                for sub_page_index in range(1, max_sub_pages + 1):
+                    sub_comments_data = await sub_comment.get_sub_comments(
+                        page_index=sub_page_index,
+                        page_size=sub_page_size,
+                    )
+                    sub_replies = sub_comments_data.get("replies") or []
+                    sub_pages_fetched += 1
+                    sub_replies_scanned += len(sub_replies)
+
+                    logger.debug(
+                        "子评论页检查: dyn=%s root=%s page=%s replies=%s cred=%s",
+                        _short_dyn_id(dyn_id),
+                        root_rpid,
+                        sub_page_index,
+                        len(sub_replies),
+                        cred_name,
+                    )
+
+                    for sub_reply in sub_replies:
+                        _append_target_comment_event(
+                            events,
+                            seen_comment_ids,
+                            sub_reply,
+                            target_uids_str,
+                            comment_level="sub",
+                            root_rpid=root_rpid,
+                        )
+
+                    if len(sub_replies) < sub_page_size:
+                        break
+                    await asyncio.sleep(page_delay)
 
             if not replies:
                 break
@@ -208,19 +261,25 @@ class BiliTopicClient:
         stats = {
             "pages": pages_fetched,
             "items": replies_scanned,
+            "inline_sub_items": inline_sub_replies_scanned,
+            "sub_roots": sub_roots_checked,
+            "sub_pages": sub_pages_fetched,
+            "sub_items": sub_replies_scanned,
             "hits": len(events),
             "elapsed": elapsed,
             "rid": rid_str,
             "comment_type": comment_type,
         }
         logger.info(
-            "评论检查完成: dyn=%s cred=%s rid=%s type=%s pages=%s replies=%s hits=%s elapsed=%.2fs",
+            "评论检查完成: dyn=%s cred=%s rid=%s type=%s pages=%s replies=%s sub_pages=%s sub_replies=%s hits=%s elapsed=%.2fs",
             _short_dyn_id(dyn_id),
             cred_name,
             rid_str,
             comment_type,
             pages_fetched,
             replies_scanned,
+            sub_pages_fetched,
+            sub_replies_scanned,
             len(events),
             elapsed,
         )
@@ -247,6 +306,77 @@ class BiliTopicClient:
 
 def _reply_mid(reply: dict[str, Any]) -> Any:
     return reply.get("mid") or reply.get("member", {}).get("mid")
+
+
+def _reply_rpid(reply: dict[str, Any]) -> str:
+    return str(reply.get("rpid_str") or reply.get("rpid") or "")
+
+
+def _reply_root(reply: dict[str, Any]) -> str:
+    return str(reply.get("root") or "")
+
+
+def _reply_parent(reply: dict[str, Any]) -> str:
+    return str(reply.get("parent") or "")
+
+
+def _reply_content(reply: dict[str, Any]) -> str:
+    content = reply.get("content") or {}
+    return str(content.get("message") or "")
+
+
+def _has_sub_replies(reply: dict[str, Any], inline_sub_replies: list[dict[str, Any]]) -> bool:
+    if inline_sub_replies:
+        return True
+    try:
+        return int(reply.get("rcount") or 0) > 0
+    except (TypeError, ValueError):
+        return bool(reply.get("rcount"))
+
+
+def _append_target_comment_event(
+    events: list[dict[str, Any]],
+    seen_comment_ids: set[str],
+    reply: dict[str, Any],
+    target_uids_str: set[str],
+    comment_level: str,
+    root_rpid: str = "",
+) -> None:
+    comment_id = _reply_rpid(reply)
+    dedupe_key = comment_id or f"{comment_level}:{_reply_mid(reply)}:{reply.get('ctime')}:{_reply_content(reply)}"
+    if dedupe_key in seen_comment_ids:
+        return
+    seen_comment_ids.add(dedupe_key)
+
+    mid = _reply_mid(reply)
+    if str(mid) not in target_uids_str:
+        return
+
+    ctime = reply.get("ctime")
+    root = _reply_root(reply) or root_rpid
+    parent = _reply_parent(reply)
+    events.append(
+        {
+            "target_uid": int(mid),
+            "target_name": reply.get("member", {}).get("uname") or "",
+            "event_type": "comment",
+            "comment_level": comment_level,
+            "comment_id": comment_id,
+            "root_comment_id": root,
+            "parent_comment_id": parent,
+            "commented_at": _format_timestamp(ctime) if ctime else "",
+            "content": _reply_content(reply),
+            "raw": {
+                "rpid": comment_id,
+                "root": root,
+                "parent": parent,
+                "ctime": ctime,
+                "comment_level": comment_level,
+                "emote": (reply.get("content") or {}).get("emote") or {},
+                "pictures": (reply.get("content") or {}).get("pictures") or [],
+            },
+        }
+    )
 
 
 def _format_timestamp(value: Any) -> str:
