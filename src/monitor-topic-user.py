@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -52,12 +53,12 @@ class TopicUserMonitor:
             max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_PEAK", 50))),
         )
         self.dynamic_peak_hours = _normalize_hours(getattr(config, "DYNAMIC_PEAK_HOURS", []))
-        self.dynamic_expand_tail_age_minutes = max(0.0, float(getattr(config, "DYNAMIC_EXPAND_TAIL_AGE_MINUTES", 90)))
+        self.dynamic_expand_tail_age_minutes = max(0.0, float(getattr(config, "DYNAMIC_EXPAND_TAIL_AGE_MINUTES", 60)))
         self.dynamic_shrink_tail_age_minutes = max(
             self.dynamic_expand_tail_age_minutes,
             float(getattr(config, "DYNAMIC_SHRINK_TAIL_AGE_MINUTES", 240)),
         )
-        self.dynamic_limit_burst_rounds = max(1, int(getattr(config, "DYNAMIC_LIMIT_BURST_ROUNDS", 8)))
+        self.dynamic_limit_burst_rounds = max(1, int(getattr(config, "DYNAMIC_LIMIT_BURST_ROUNDS", 3)))
         self.dynamic_limit_decay_rounds = max(1, int(getattr(config, "DYNAMIC_LIMIT_DECAY_ROUNDS", 6)))
         self.dynamic_page_delay = max(0.0, float(getattr(config, "DYNAMIC_PAGE_DELAY", min(self.request_delay, 0.3))))
         self.dynamic_limit_quiet_rounds = 0
@@ -205,21 +206,21 @@ class TopicUserMonitor:
             return
 
         tail_age = _oldest_dynamic_age_minutes(dynamics)
-        hit_pressure = candidate_hit_count > 0 or new_count > 0
+        new_activity_pressure = new_count > 0
         feed_pressure = (
             len(dynamics) >= fetched_limit
             and tail_age is not None
             and tail_age <= self.dynamic_expand_tail_age_minutes
         )
 
-        if hit_pressure:
+        if new_activity_pressure:
             self.dynamic_limit_burst_until_round = self.total_checks + self.dynamic_limit_burst_rounds
 
         target_limit = self.dynamic_limit
         reasons: list[str] = []
-        if hit_pressure and target_limit < self.dynamic_limit_burst:
+        if new_activity_pressure and target_limit < self.dynamic_limit_burst:
             target_limit = self.dynamic_limit_burst
-            reasons.append("目标用户命中")
+            reasons.append("发现新通知")
         if feed_pressure:
             target_limit = max(target_limit, min(self.dynamic_limit_max, self.dynamic_limit + self.dynamic_limit_step))
             reasons.append(f"尾部覆盖仅{_format_age_minutes(tail_age)}")
@@ -256,7 +257,7 @@ class TopicUserMonitor:
                 )
             return
 
-        if feed_pressure or hit_pressure:
+        if feed_pressure or new_activity_pressure:
             self.dynamic_limit_quiet_rounds = 0
 
     async def _scan_dynamics(self, dynamics: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -627,13 +628,25 @@ def setup_logging() -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_level_name = str(getattr(config, "LOG_LEVEL", "INFO")).upper()
     log_level = getattr(logging, log_level_name, logging.INFO)
+    log_max_bytes = max(0, int(getattr(config, "LOG_MAX_BYTES", 100 * 1024 * 1024)))
+    log_backup_count = max(0, int(getattr(config, "LOG_BACKUP_COUNT", 14)))
 
     formatter = ChinaTimeFormatter(
         "%(asctime)s - [%(levelname)s] %(name)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    if log_max_bytes:
+        file_handler: logging.Handler = RotatingFileHandler(
+            log_file,
+            maxBytes=log_max_bytes,
+            backupCount=log_backup_count,
+            encoding="utf-8",
+        )
+    else:
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+
     handlers: list[logging.Handler] = [
-        logging.FileHandler(log_file, encoding="utf-8"),
+        file_handler,
         logging.StreamHandler(),
     ]
     for handler in handlers:

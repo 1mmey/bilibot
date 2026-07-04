@@ -14,7 +14,8 @@ from time_utils import format_china_timestamp
 logger = logging.getLogger(__name__)
 
 FEATURES = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard"
-TOPIC_FEED_PAGE_SIZE = 50
+# The topic feed can return a stale slice when page_size=50; 40 preserves latest order.
+TOPIC_FEED_PAGE_SIZE = 40
 
 
 class BiliTopicClient:

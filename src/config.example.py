@@ -17,12 +17,12 @@ REQUEST_DELAY = 0.5  # 单个 worker 内阶段延迟（秒）
 DYNAMIC_LIMIT = 20  # 平时每轮获取的动态数量
 DYNAMIC_PAGE_DELAY = 0.3  # 话题动态多页拉取时的页间延迟
 ENABLE_ADAPTIVE_DYNAMIC_LIMIT = True  # 高峰期自动扩大动态检查窗口
-DYNAMIC_LIMIT_MAX = 50  # 自适应动态窗口上限；超过 50 时才用 offset 翻页
+DYNAMIC_LIMIT_MAX = 50  # 自适应动态窗口上限；超过 40 时会用 offset 翻页
 DYNAMIC_LIMIT_STEP = 10  # 每次扩大或回落的动态条数
 DYNAMIC_LIMIT_BURST = 50  # 命中目标用户后短时间保持的动态窗口
-DYNAMIC_LIMIT_BURST_ROUNDS = 8  # 命中后保持扩大窗口的轮数
+DYNAMIC_LIMIT_BURST_ROUNDS = 3  # 发现新通知后保持扩大窗口的轮数
 DYNAMIC_LIMIT_DECAY_ROUNDS = 6  # 安静多少轮后回落一次窗口
-DYNAMIC_EXPAND_TAIL_AGE_MINUTES = 90  # 窗口末尾动态小于该年龄时认为话题拥塞
+DYNAMIC_EXPAND_TAIL_AGE_MINUTES = 60  # 窗口末尾动态小于该年龄时认为话题拥塞
 DYNAMIC_SHRINK_TAIL_AGE_MINUTES = 240  # 窗口末尾动态大于该年龄且安静时才回落
 DYNAMIC_PEAK_HOURS = [13, 14, 15, 22]  # 远端历史命中最集中的高风险小时段
 DYNAMIC_LIMIT_PEAK = 50  # 高风险小时段的最低动态窗口
@@ -36,6 +36,8 @@ SUB_COMMENT_PAGE_SIZE = 10  # 子评论每页条数，B站接口最大通常为2
 # 文件路径
 LOG_FILE = PROJECT_ROOT / "logs" / "monitor_log.txt"
 LOG_LEVEL = "INFO"
+LOG_MAX_BYTES = 100 * 1024 * 1024  # 单个日志文件最大 100MB；设为 0 可关闭应用内轮转
+LOG_BACKUP_COUNT = 14  # 最多保留 14 个历史日志文件，连同当前日志约 1.5GB
 CREDENTIALS_DIR = PROJECT_ROOT / "credentials"  # 凭据目录，支持多个文件
 ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 

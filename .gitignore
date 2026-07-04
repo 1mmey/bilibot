@@ -1,21 +1,25 @@
 # .gitignore
 
 # 登录凭据
-credentials/
+credentials/*
+!credentials/.gitkeep
 *.json
 
 # 本地配置
 src/config.py
 
 # 日志文件
-logs/
+logs/*
+!logs/.gitkeep
 *.log
 
 # 活动留档
-data/
+data/*
+!data/.gitkeep
 
 # 评论截图
-screenshots/
+screenshots/*
+!screenshots/.gitkeep
 *.png
 *.jpg
 
