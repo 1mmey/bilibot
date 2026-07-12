@@ -77,14 +77,22 @@ class TopicUserMonitor:
         archive_db_file = Path(getattr(config, "ACTIVITY_DB_FILE", config.PROJECT_ROOT / "data" / "activity_events.sqlite3"))
         self.archive = ActivityArchive(archive_db_file)
         self.recent_event_ids: set[str] = set()
+        self.onebot_timeout_seconds = max(1, int(getattr(config, "ONEBOT_TIMEOUT_SECONDS", 20)))
         self.notifier = OneBotNotifier(
             enabled=bool(config.ENABLE_ONEBOT),
             http_url=str(config.ONEBOT_HTTP_URL),
             target_type=str(config.ONEBOT_TARGET_TYPE),
             target_id=int(config.ONEBOT_TARGET_ID),
             access_token=str(getattr(config, "ONEBOT_ACCESS_TOKEN", "")),
+            timeout=self.onebot_timeout_seconds,
         )
         self.comment_screenshot_enabled = bool(getattr(config, "ENABLE_COMMENT_SCREENSHOT", True))
+        self.screenshot_retry_attempts = max(1, int(getattr(config, "SCREENSHOT_RETRY_ATTEMPTS", 3)))
+        self.screenshot_retry_delay_seconds = max(0.0, float(getattr(config, "SCREENSHOT_RETRY_DELAY_SECONDS", 5)))
+        self.screenshot_attempt_timeout_seconds = max(
+            1.0,
+            float(getattr(config, "SCREENSHOT_ATTEMPT_TIMEOUT_SECONDS", 45)),
+        )
         self.notification_retry_limit = int(getattr(config, "NOTIFICATION_RETRY_LIMIT_PER_ROUND", 5))
         self.screenshot_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "SCREENSHOT_WORKERS", 1))))
         self.notification_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "NOTIFICATION_WORKERS", 3))))
@@ -140,23 +148,18 @@ class TopicUserMonitor:
             _format_age_minutes(_oldest_dynamic_age_minutes(dynamics)),
         )
 
-        new_count = 0
         scan_started = time.time()
-        events = await self._scan_dynamics(dynamics)
+        candidate_count, new_count = await self._scan_dynamics(dynamics)
         scan_elapsed = time.time() - scan_started
         logger.info(
             "并发查询完成 | workers=%s | 候选动态=%s | 候选活动=%s | 查询耗时=%.1fs",
             min(self.check_workers, len(dynamics)),
             len(dynamics),
-            len(events),
+            candidate_count,
             scan_elapsed,
         )
 
-        for event in events:
-            if await self._handle_event(event):
-                new_count += 1
-
-        self._tune_dynamic_limit(dynamic_limit, dynamics, candidate_hit_count=len(events), new_count=new_count)
+        self._tune_dynamic_limit(dynamic_limit, dynamics, candidate_hit_count=candidate_count, new_count=new_count)
 
         elapsed = time.time() - check_start
         cred_usage = ", ".join(f"{name}:{count}" for name, count in self.cred_manager.get_stats())
@@ -260,7 +263,7 @@ class TopicUserMonitor:
         if feed_pressure or new_activity_pressure:
             self.dynamic_limit_quiet_rounds = 0
 
-    async def _scan_dynamics(self, dynamics: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    async def _scan_dynamics(self, dynamics: list[dict[str, Any]]) -> tuple[int, int]:
         total = len(dynamics)
         worker_count = min(self.check_workers, total)
         queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue()
@@ -268,7 +271,7 @@ class TopicUserMonitor:
             queue.put_nowait((index, dyn_item))
 
         stop_event = asyncio.Event()
-        results: list[tuple[int, list[dict[str, Any]]]] = []
+        results: list[tuple[int, int, int]] = []
         risk_errors: list[Exception] = []
 
         async def worker(worker_id: int) -> None:
@@ -280,7 +283,11 @@ class TopicUserMonitor:
 
                 try:
                     events = await self._scan_dynamic(index, total, dyn_item, worker_id)
-                    results.append((index, events))
+                    new_count = 0
+                    for event in events:
+                        if await self._handle_event(event):
+                            new_count += 1
+                    results.append((index, len(events), new_count))
                 except ResponseCodeException as exc:
                     stop_event.set()
                     risk_errors.append(exc)
@@ -302,8 +309,9 @@ class TopicUserMonitor:
         if risk_errors:
             raise risk_errors[0]
 
-        results.sort(key=lambda item: item[0])
-        return [event for _, events in results for event in events]
+        candidate_count = sum(item[1] for item in results)
+        new_count = sum(item[2] for item in results)
+        return candidate_count, new_count
 
     async def _scan_dynamic(self, index: int, total: int, dyn_item: dict[str, Any], worker_id: int) -> list[dict[str, Any]]:
         context = extract_dynamic_context(dyn_item)
@@ -573,19 +581,64 @@ class TopicUserMonitor:
                 credential_file = first_credential_file(config.CREDENTIALS_DIR)
 
             output_path = self._comment_screenshot_output_path(event)
-            result = await capture_comment_screenshot(
-                dynamic_url=str(event["dynamic_url"]),
-                comment_text=str(event.get("content") or ""),
-                output_path=output_path,
-                credential_file=credential_file,
-                comment_id=str(event.get("raw", {}).get("rpid") or ""),
-                comment_level=str(event.get("comment_level") or ""),
-                viewport_width=int(getattr(config, "SCREENSHOT_VIEWPORT_WIDTH", 1000)),
-                viewport_height=int(getattr(config, "SCREENSHOT_VIEWPORT_HEIGHT", 1400)),
-                device_scale_factor=int(getattr(config, "SCREENSHOT_DEVICE_SCALE_FACTOR", 2)),
-                timeout_ms=int(getattr(config, "SCREENSHOT_TIMEOUT_MS", 20000)),
-            )
-            return result
+            last_error: Exception | None = None
+            for attempt in range(1, self.screenshot_retry_attempts + 1):
+                try:
+                    logger.info(
+                        "开始评论截图: event_id=%s attempt=%s/%s timeout=%.1fs",
+                        event.get("event_id"),
+                        attempt,
+                        self.screenshot_retry_attempts,
+                        self.screenshot_attempt_timeout_seconds,
+                    )
+                    result = await asyncio.wait_for(
+                        capture_comment_screenshot(
+                            dynamic_url=str(event["dynamic_url"]),
+                            comment_text=str(event.get("content") or ""),
+                            output_path=output_path,
+                            credential_file=credential_file,
+                            comment_id=str(event.get("raw", {}).get("rpid") or ""),
+                            comment_level=str(event.get("comment_level") or ""),
+                            viewport_width=int(getattr(config, "SCREENSHOT_VIEWPORT_WIDTH", 1000)),
+                            viewport_height=int(getattr(config, "SCREENSHOT_VIEWPORT_HEIGHT", 1400)),
+                            device_scale_factor=int(getattr(config, "SCREENSHOT_DEVICE_SCALE_FACTOR", 2)),
+                            timeout_ms=int(getattr(config, "SCREENSHOT_TIMEOUT_MS", 20000)),
+                        ),
+                        timeout=self.screenshot_attempt_timeout_seconds,
+                    )
+                    if attempt > 1:
+                        logger.info("评论截图重试成功: event_id=%s attempt=%s", event.get("event_id"), attempt)
+                    return result
+                except Exception as exc:
+                    last_error = exc
+                    if output_path.exists():
+                        try:
+                            output_path.unlink()
+                        except OSError:
+                            logger.debug("删除失败截图文件失败: path=%s", output_path, exc_info=True)
+
+                    if attempt >= self.screenshot_retry_attempts:
+                        break
+
+                    logger.warning(
+                        "评论截图失败，准备重试: event_id=%s attempt=%s/%s error=%s",
+                        event.get("event_id"),
+                        attempt,
+                        self.screenshot_retry_attempts,
+                        _format_exception(exc),
+                    )
+                    if self.screenshot_retry_delay_seconds > 0:
+                        await asyncio.sleep(self.screenshot_retry_delay_seconds)
+
+            if last_error:
+                logger.warning(
+                    "评论截图失败，继续发送文字通知: event_id=%s attempts=%s error=%s",
+                    event.get("event_id"),
+                    self.screenshot_retry_attempts,
+                    _format_exception(last_error),
+                    exc_info=True,
+                )
+            return None
         except Exception as exc:
             logger.warning("评论截图失败，继续发送文字通知: event_id=%s error=%s", event.get("event_id"), exc, exc_info=True)
             return None
@@ -616,10 +669,23 @@ class TopicUserMonitor:
             self.dynamic_shrink_tail_age_minutes,
         )
         logger.info("凭据数量: %s | 多账号轮询: %s", len(self.cred_manager.credentials), "启用" if config.USE_MULTI_CREDENTIAL else "禁用")
-        logger.info("OneBot 推送: %s | 类型: %s | 目标: %s", "启用" if config.ENABLE_ONEBOT else "禁用", config.ONEBOT_TARGET_TYPE, config.ONEBOT_TARGET_ID)
+        logger.info(
+            "OneBot 推送: %s | 类型: %s | 目标: %s | timeout=%ss",
+            "启用" if config.ENABLE_ONEBOT else "禁用",
+            config.ONEBOT_TARGET_TYPE,
+            config.ONEBOT_TARGET_ID,
+            self.onebot_timeout_seconds,
+        )
         logger.info("日志文件: %s", config.LOG_FILE)
         logger.info("活动留档数据库: %s", self.archive.path)
-        logger.info("评论截图: %s | 目录: %s", "启用" if self.comment_screenshot_enabled else "禁用", getattr(config, "SCREENSHOT_DIR", "N/A"))
+        logger.info(
+            "评论截图: %s | 目录: %s | retry=%s | attempt_timeout=%.1fs | retry_delay=%.1fs",
+            "启用" if self.comment_screenshot_enabled else "禁用",
+            getattr(config, "SCREENSHOT_DIR", "N/A"),
+            self.screenshot_retry_attempts,
+            self.screenshot_attempt_timeout_seconds,
+            self.screenshot_retry_delay_seconds,
+        )
         logger.info("=" * 72)
 
 
@@ -867,6 +933,11 @@ def _short_dyn_id(dyn_id: str) -> str:
 def _is_risk_exception(exc: Exception) -> bool:
     text = f"{type(exc).__name__}: {exc}".lower()
     return any(marker in text for marker in ("412", "429", "403", "验证码", "captcha", "login", "登录", "未登录"))
+
+
+def _format_exception(exc: BaseException) -> str:
+    message = str(exc)
+    return message if message else type(exc).__name__
 
 
 async def async_main() -> None:

@@ -68,29 +68,30 @@ async def capture_comment_screenshot(
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(
-            viewport={"width": viewport_width, "height": viewport_height},
-            device_scale_factor=device_scale_factor,
-            locale="zh-CN",
-        )
-        await context.add_cookies(load_cookies(credential_file))
-        page = await context.new_page()
+        try:
+            context = await browser.new_context(
+                viewport={"width": viewport_width, "height": viewport_height},
+                device_scale_factor=device_scale_factor,
+                locale="zh-CN",
+            )
+            await context.add_cookies(load_cookies(credential_file))
+            page = await context.new_page()
 
-        await page.goto(comment_url(dynamic_url), wait_until="domcontentloaded", timeout=timeout_ms)
-        await apply_screenshot_styles(page)
-        await prepare_comment_view(page)
+            await page.goto(comment_url(dynamic_url), wait_until="domcontentloaded", timeout=timeout_ms)
+            await apply_screenshot_styles(page)
+            await prepare_comment_view(page)
 
-        element = await find_comment_element(page, text_probe, comment_id, comment_level=comment_level)
-        if element:
-            await screenshot_comment_container(page, element, output)
-            logger.info("评论截图成功: %s", output)
-        else:
-            if text_probe or comment_id:
-                raise RuntimeError(f"未定位到目标评论: comment_id={comment_id or '-'} text={text_probe or '-'}")
-            await page.screenshot(path=str(output), full_page=False)
-            logger.warning("未定位到评论文本，已保存页面兜底截图: %s", output)
-
-        await browser.close()
+            element = await find_comment_element(page, text_probe, comment_id, comment_level=comment_level)
+            if element:
+                await screenshot_comment_container(page, element, output)
+                logger.info("评论截图成功: %s", output)
+            else:
+                if text_probe or comment_id:
+                    raise RuntimeError(f"未定位到目标评论: comment_id={comment_id or '-'} text={text_probe or '-'}")
+                await page.screenshot(path=str(output), full_page=False)
+                logger.warning("未定位到评论文本，已保存页面兜底截图: %s", output)
+        finally:
+            await browser.close()
 
     return output
 

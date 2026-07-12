@@ -31,7 +31,7 @@ class OneBotNotifier:
         target_type: str,
         target_id: int,
         access_token: str = "",
-        timeout: int = 5,
+        timeout: int = 20,
     ):
         self.enabled = enabled
         self.http_url = http_url.rstrip("/")
@@ -120,8 +120,9 @@ class OneBotNotifier:
                     logger.info("OneBot %s推送成功: target=%s:%s message_id=%s", attempt, self.target_type, self.target_id, message_id)
                     return NotificationResult(True, message_id=message_id, attempt=attempt)
         except Exception as exc:
-            logger.warning("OneBot %s推送异常: %s", attempt, exc)
-            return NotificationResult(False, error=str(exc), attempt=attempt)
+            error = _format_exception(exc)
+            logger.warning("OneBot %s推送异常: %s", attempt, error)
+            return NotificationResult(False, error=error, attempt=attempt)
 
     def _build_payload(self, message: str, image_path: str | Path | None = None) -> tuple[str, dict[str, Any]]:
         onebot_message: Any = message
@@ -157,3 +158,8 @@ class OneBotNotifier:
         except json.JSONDecodeError:
             return {"status": "ok", "raw": text}
         return payload if isinstance(payload, dict) else {"status": "ok", "raw": payload}
+
+
+def _format_exception(exc: BaseException) -> str:
+    message = str(exc)
+    return message if message else type(exc).__name__

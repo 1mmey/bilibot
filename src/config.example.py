@@ -50,6 +50,9 @@ SCREENSHOT_VIEWPORT_WIDTH = 1000
 SCREENSHOT_VIEWPORT_HEIGHT = 1400
 SCREENSHOT_DEVICE_SCALE_FACTOR = 2
 SCREENSHOT_TIMEOUT_MS = 20000
+SCREENSHOT_RETRY_ATTEMPTS = 3  # 评论没有渲染出来或截图失败时，从头重试的次数
+SCREENSHOT_RETRY_DELAY_SECONDS = 5  # 两次截图尝试之间的等待时间
+SCREENSHOT_ATTEMPT_TIMEOUT_SECONDS = 45  # 单次截图尝试的总超时，避免通知被长期压住
 
 # OneBot (NapCat) 推送配置
 ENABLE_ONEBOT = False  # 是否启用OneBot推送
@@ -57,5 +60,6 @@ ONEBOT_HTTP_URL = "http://localhost:3000"  # OneBot HTTP API地址
 ONEBOT_ACCESS_TOKEN = ""  # OneBot访问令牌，未设置secret时留空
 ONEBOT_TARGET_TYPE = "private"  # 推送类型: private(私聊) 或 group(群聊)
 ONEBOT_TARGET_ID = 0  # 目标QQ号或群号
+ONEBOT_TIMEOUT_SECONDS = 20  # OneBot HTTP 响应超时；过短可能导致消息已发出但程序误判失败后补发
 NOTIFICATION_WORKERS = 3  # 同时执行的 OneBot 发送任务数
 NOTIFICATION_RETRY_LIMIT_PER_ROUND = 5  # 每轮最多补发的失败/待发送通知数
