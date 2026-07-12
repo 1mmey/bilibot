@@ -278,6 +278,12 @@ class ActivityArchive:
             _clip_error(error),
         )
 
+    def mark_event_notification_disabled(self, event_table: str, event_id: str) -> None:
+        with closing(self._connect()) as conn:
+            with conn:
+                self._update_event_notification(conn, event_table, event_id, "disabled", "")
+        logger.debug("OneBot 未启用，事件仅留档: table=%s event_id=%s", event_table, event_id)
+
     def update_comment_screenshot_path(self, event_id: str, screenshot_path: str) -> None:
         with closing(self._connect()) as conn:
             with conn:

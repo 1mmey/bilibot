@@ -32,6 +32,8 @@ MAX_REACTION_PAGES = 1  # 单条动态最多检查的互动页数
 MAX_COMMENT_PAGES = 1  # 单条动态最多检查的评论页数
 MAX_SUB_COMMENT_PAGES = 1  # 每条一级评论最多检查的子评论页数
 SUB_COMMENT_PAGE_SIZE = 10  # 子评论每页条数，B站接口最大通常为20
+COMMENT_META_CACHE_SIZE = 2000  # 评论区元数据缓存上限，避免长期运行时无限增长
+RECENT_EVENT_CACHE_SIZE = 5000  # 进程内近期事件缓存上限，持久去重仍由 SQLite 保证
 
 # 文件路径
 LOG_FILE = PROJECT_ROOT / "logs" / "monitor_log.txt"
@@ -43,7 +45,7 @@ ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 
 # 评论截图配置
 ENABLE_COMMENT_SCREENSHOT = True  # 评论命中时截图并随 QQ 推送
-SCREENSHOT_WORKERS = 1  # 同时执行的评论截图任务数，建议保持为 1
+SCREENSHOT_WORKERS = 2  # 同时执行的评论截图任务数；当前服务器验证可支持 2，不建议继续提高
 SCREENSHOT_DIR = PROJECT_ROOT / "screenshots"
 SCREENSHOT_CREDENTIAL_FILE = ""  # 留空时自动使用 credentials/ 下第一个凭据
 SCREENSHOT_VIEWPORT_WIDTH = 1000
@@ -52,7 +54,8 @@ SCREENSHOT_DEVICE_SCALE_FACTOR = 2
 SCREENSHOT_TIMEOUT_MS = 20000
 SCREENSHOT_RETRY_ATTEMPTS = 3  # 评论没有渲染出来或截图失败时，从头重试的次数
 SCREENSHOT_RETRY_DELAY_SECONDS = 5  # 两次截图尝试之间的等待时间
-SCREENSHOT_ATTEMPT_TIMEOUT_SECONDS = 45  # 单次截图尝试的总超时，避免通知被长期压住
+SCREENSHOT_ATTEMPT_TIMEOUT_SECONDS = 45  # 单次截图尝试超时
+SCREENSHOT_TOTAL_TIMEOUT_SECONDS = 60  # 包含等待截图 worker 和全部重试，超时后立即降级为文字通知
 
 # OneBot (NapCat) 推送配置
 ENABLE_ONEBOT = False  # 是否启用OneBot推送
@@ -63,3 +66,4 @@ ONEBOT_TARGET_ID = 0  # 目标QQ号或群号
 ONEBOT_TIMEOUT_SECONDS = 20  # OneBot HTTP 响应超时；过短可能导致消息已发出但程序误判失败后补发
 NOTIFICATION_WORKERS = 3  # 同时执行的 OneBot 发送任务数
 NOTIFICATION_RETRY_LIMIT_PER_ROUND = 5  # 每轮最多补发的失败/待发送通知数
+SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 30  # 收到退出信号后等待后台通知任务完成的最长时间

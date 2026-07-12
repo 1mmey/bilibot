@@ -112,7 +112,8 @@ class OneBotNotifier:
                     response = self._parse_json(text)
                     retcode = response.get("retcode")
                     status = response.get("status")
-                    if retcode not in (0, None) or status not in ("ok", None):
+                    has_success_marker = retcode in (0, "0") or status == "ok"
+                    if not has_success_marker or retcode not in (0, "0", None) or status not in ("ok", None):
                         logger.warning("OneBot %s推送返回异常: %s", attempt, response)
                         return NotificationResult(False, error=str(response), attempt=attempt)
 
@@ -155,9 +156,11 @@ class OneBotNotifier:
 
         try:
             payload = json.loads(text)
-        except json.JSONDecodeError:
-            return {"status": "ok", "raw": text}
-        return payload if isinstance(payload, dict) else {"status": "ok", "raw": payload}
+        except json.JSONDecodeError as exc:
+            raise ValueError("OneBot 响应不是有效 JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("OneBot 响应 JSON 不是对象")
+        return payload
 
 
 def _format_exception(exc: BaseException) -> str:

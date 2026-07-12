@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import OrderedDict
 from typing import Any
 
 from bilibili_api import Credential, comment, dynamic
@@ -21,8 +22,9 @@ TOPIC_FEED_PAGE_SIZE = 40
 class BiliTopicClient:
     """Bilibili topic feed, reaction and comment probes used by the monitor."""
 
-    def __init__(self):
-        self._comment_meta_cache: dict[str, tuple[str, int]] = {}
+    def __init__(self, comment_meta_cache_size: int = 2000):
+        self._comment_meta_cache_size = max(0, int(comment_meta_cache_size))
+        self._comment_meta_cache: OrderedDict[str, tuple[str, int]] = OrderedDict()
 
     async def get_topic_latest_dynamics(self, topic_id: int, limit: int, page_delay: float = 0.0) -> list[dict[str, Any]]:
         start_time = time.time()
@@ -168,7 +170,7 @@ class BiliTopicClient:
             "has_more_after_limit": has_more and pages_fetched >= max_pages,
             "elapsed": elapsed,
         }
-        logger.info(
+        logger.debug(
             "互动检查完成: dyn=%s cred=%s pages=%s items=%s hits=%s elapsed=%.2fs",
             _short_dyn_id(dyn_id),
             cred_name,
@@ -320,7 +322,7 @@ class BiliTopicClient:
             "rid": rid_str,
             "comment_type": comment_type,
         }
-        logger.info(
+        logger.debug(
             "评论检查完成: dyn=%s cred=%s rid=%s type=%s pages=%s replies=%s sub_pages=%s sub_replies=%s hits=%s elapsed=%.2fs",
             _short_dyn_id(dyn_id),
             cred_name,
@@ -338,6 +340,7 @@ class BiliTopicClient:
     async def _get_comment_meta(self, dyn: dynamic.Dynamic, dyn_id: str) -> tuple[str, int | None]:
         cached = self._comment_meta_cache.get(str(dyn_id))
         if cached:
+            self._comment_meta_cache.move_to_end(str(dyn_id))
             return cached
 
         info = await dyn.get_info()
@@ -349,8 +352,12 @@ class BiliTopicClient:
         except (TypeError, ValueError):
             comment_type = None
 
-        if rid_str and comment_type:
-            self._comment_meta_cache[str(dyn_id)] = (rid_str, comment_type)
+        if rid_str and comment_type and self._comment_meta_cache_size > 0:
+            cache_key = str(dyn_id)
+            self._comment_meta_cache[cache_key] = (rid_str, comment_type)
+            self._comment_meta_cache.move_to_end(cache_key)
+            while len(self._comment_meta_cache) > self._comment_meta_cache_size:
+                self._comment_meta_cache.popitem(last=False)
         return rid_str, comment_type
 
 

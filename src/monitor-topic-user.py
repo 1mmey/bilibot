@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import logging
 import re
+import signal
 import time
+from collections import deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -73,10 +75,14 @@ class TopicUserMonitor:
             config.CREDENTIALS_DIR,
             use_multi_credential=bool(config.USE_MULTI_CREDENTIAL),
         )
-        self.client = BiliTopicClient()
+        self.client = BiliTopicClient(
+            comment_meta_cache_size=int(getattr(config, "COMMENT_META_CACHE_SIZE", 2000)),
+        )
         archive_db_file = Path(getattr(config, "ACTIVITY_DB_FILE", config.PROJECT_ROOT / "data" / "activity_events.sqlite3"))
         self.archive = ActivityArchive(archive_db_file)
+        self.recent_event_cache_size = max(0, int(getattr(config, "RECENT_EVENT_CACHE_SIZE", 5000)))
         self.recent_event_ids: set[str] = set()
+        self.recent_event_order: deque[str] = deque()
         self.onebot_timeout_seconds = max(1, int(getattr(config, "ONEBOT_TIMEOUT_SECONDS", 20)))
         self.notifier = OneBotNotifier(
             enabled=bool(config.ENABLE_ONEBOT),
@@ -93,38 +99,91 @@ class TopicUserMonitor:
             1.0,
             float(getattr(config, "SCREENSHOT_ATTEMPT_TIMEOUT_SECONDS", 45)),
         )
+        self.screenshot_total_timeout_seconds = max(
+            1.0,
+            float(getattr(config, "SCREENSHOT_TOTAL_TIMEOUT_SECONDS", 60)),
+        )
         self.notification_retry_limit = int(getattr(config, "NOTIFICATION_RETRY_LIMIT_PER_ROUND", 5))
-        self.screenshot_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "SCREENSHOT_WORKERS", 1))))
+        self.screenshot_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "SCREENSHOT_WORKERS", 2))))
         self.notification_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "NOTIFICATION_WORKERS", 3))))
         self.notification_tasks: set[asyncio.Task[None]] = set()
         self.active_notification_outbox_ids: set[int] = set()
         self.pending_screenshot_outbox_ids: set[int] = set()
+        self.stop_event = asyncio.Event()
+        self.shutdown_drain_timeout_seconds = max(
+            0.0,
+            float(getattr(config, "SHUTDOWN_DRAIN_TIMEOUT_SECONDS", 30)),
+        )
 
         self.total_checks = 0
         self.total_found = 0
 
     async def run_forever(self) -> None:
         self._log_startup()
-        while True:
-            try:
-                await self.run_once()
-            except ResponseCodeException as exc:
-                logger.error("API 错误: %s", exc)
-                if _is_risk_exception(exc):
-                    warning = f"[B站监控] 风控警告\n触发接口风险信号，暂停 5 分钟。\n错误: {exc}"
-                    logger.warning("触发接口风险信号，暂停 5 分钟")
-                    await self.notifier.send(warning)
-                    await asyncio.sleep(300)
-            except Exception as exc:
-                logger.error("未预期错误: %s", exc, exc_info=True)
-                if _is_risk_exception(exc):
-                    warning = f"[B站监控] 风控警告\n触发接口风险信号，暂停 5 分钟。\n错误: {exc}"
-                    logger.warning("未预期错误包含风险信号，暂停 5 分钟")
-                    await self.notifier.send(warning)
-                    await asyncio.sleep(300)
+        try:
+            while not self.stop_event.is_set():
+                risk_pause = False
+                try:
+                    await self.run_once()
+                except ResponseCodeException as exc:
+                    logger.error("API 错误: %s", exc)
+                    if _is_risk_exception(exc):
+                        warning = f"[B站监控] 风控警告\n触发接口风险信号，暂停 5 分钟。\n错误: {exc}"
+                        logger.warning("触发接口风险信号，暂停 5 分钟")
+                        await self.notifier.send(warning)
+                        risk_pause = True
+                except Exception as exc:
+                    logger.error("未预期错误: %s", exc, exc_info=True)
+                    if _is_risk_exception(exc):
+                        warning = f"[B站监控] 风控警告\n触发接口风险信号，暂停 5 分钟。\n错误: {exc}"
+                        logger.warning("未预期错误包含风险信号，暂停 5 分钟")
+                        await self.notifier.send(warning)
+                        risk_pause = True
 
-            logger.debug("等待 %s 秒后开始下一轮", self.check_interval)
-            await asyncio.sleep(self.check_interval)
+                if risk_pause and await self._wait_for_stop(300):
+                    break
+                if self.stop_event.is_set():
+                    break
+                logger.debug("等待 %s 秒后开始下一轮", self.check_interval)
+                if await self._wait_for_stop(self.check_interval):
+                    break
+        finally:
+            await self._drain_notification_tasks()
+
+    def request_stop(self, signal_name: str = "") -> None:
+        if self.stop_event.is_set():
+            return
+        logger.info("收到停止请求%s，当前轮结束后退出", f" ({signal_name})" if signal_name else "")
+        self.stop_event.set()
+
+    async def _wait_for_stop(self, seconds: float) -> bool:
+        if self.stop_event.is_set():
+            return True
+        if seconds <= 0:
+            return False
+        try:
+            await asyncio.wait_for(self.stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    async def _drain_notification_tasks(self) -> None:
+        tasks = [task for task in self.notification_tasks if not task.done()]
+        if not tasks:
+            return
+
+        logger.info(
+            "等待后台通知任务结束: count=%s timeout=%.1fs",
+            len(tasks),
+            self.shutdown_drain_timeout_seconds,
+        )
+        done, pending = await asyncio.wait(tasks, timeout=self.shutdown_drain_timeout_seconds)
+        if pending:
+            logger.warning("后台通知任务未在退出期限内完成，取消剩余任务: count=%s", len(pending))
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        logger.info("后台通知任务收尾完成: completed=%s cancelled=%s", len(done), len(pending))
 
     async def run_once(self) -> None:
         self.total_checks += 1
@@ -291,14 +350,44 @@ class TopicUserMonitor:
                 except ResponseCodeException as exc:
                     stop_event.set()
                     risk_errors.append(exc)
-                    logger.error("动态查询触发 API 错误，停止未开始的任务: worker=%s index=%s error=%s", worker_id, index, exc)
+                    logger.error(
+                        "动态查询触发 API 错误，停止未开始的任务: round=%s worker=%s index=%s/%s dyn=%s stage=%s error=%s",
+                        self.total_checks,
+                        worker_id,
+                        index,
+                        total,
+                        _short_dyn_id(_dynamic_id(dyn_item)),
+                        _scan_exception_stage(exc),
+                        exc,
+                        exc_info=True,
+                    )
                 except Exception as exc:
                     if _is_risk_exception(exc):
                         stop_event.set()
                         risk_errors.append(exc)
-                        logger.error("动态查询触发风险信号，停止未开始的任务: worker=%s index=%s error=%s", worker_id, index, exc)
+                        logger.error(
+                            "动态查询触发风险信号，停止未开始的任务: round=%s worker=%s index=%s/%s dyn=%s stage=%s error=%s",
+                            self.total_checks,
+                            worker_id,
+                            index,
+                            total,
+                            _short_dyn_id(_dynamic_id(dyn_item)),
+                            _scan_exception_stage(exc),
+                            exc,
+                            exc_info=True,
+                        )
                     else:
-                        logger.warning("动态查询失败: worker=%s index=%s error=%s", worker_id, index, exc, exc_info=True)
+                        logger.warning(
+                            "动态查询失败: round=%s worker=%s index=%s/%s dyn=%s stage=%s error=%s",
+                            self.total_checks,
+                            worker_id,
+                            index,
+                            total,
+                            _short_dyn_id(_dynamic_id(dyn_item)),
+                            _scan_exception_stage(exc),
+                            exc,
+                            exc_info=True,
+                        )
                 finally:
                     queue.task_done()
 
@@ -320,7 +409,7 @@ class TopicUserMonitor:
             logger.info("跳过缺少动态 ID 的候选项: index=%s/%s", index, total)
             return []
 
-        logger.info(
+        logger.debug(
             "检查动态 %s/%s | worker=%s | dyn=%s | author=%s(%s) | pub=%s | stat=%s | text=%s",
             index,
             total,
@@ -337,14 +426,18 @@ class TopicUserMonitor:
 
         if self.max_reaction_pages > 0 and (_count_positive(context["stat_like"]) or _count_positive(context["stat_forward"])):
             credential, cred_name = self.cred_manager.get_credential()
-            reaction_events, reaction_stats = await self.client.find_target_reactions(
-                dyn_id=dyn_id,
-                target_uids=self.target_uids,
-                credential=credential,
-                cred_name=cred_name,
-                max_pages=self.max_reaction_pages,
-                page_delay=self.request_delay,
-            )
+            try:
+                reaction_events, reaction_stats = await self.client.find_target_reactions(
+                    dyn_id=dyn_id,
+                    target_uids=self.target_uids,
+                    credential=credential,
+                    cred_name=cred_name,
+                    max_pages=self.max_reaction_pages,
+                    page_delay=self.request_delay,
+                )
+            except Exception as exc:
+                _tag_scan_exception(exc, "reaction")
+                raise
             logger.debug("互动检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), reaction_stats)
             await asyncio.sleep(self.request_delay)
 
@@ -355,16 +448,20 @@ class TopicUserMonitor:
 
         if self.max_comment_pages > 0 and _count_positive(context["stat_comment"]):
             credential, cred_name = self.cred_manager.get_credential()
-            comment_events, comment_stats = await self.client.find_target_comments(
-                dyn_id=dyn_id,
-                target_uids=self.target_uids,
-                credential=credential,
-                cred_name=cred_name,
-                max_pages=self.max_comment_pages,
-                max_sub_pages=self.max_sub_comment_pages,
-                sub_page_size=self.sub_comment_page_size,
-                page_delay=self.request_delay,
-            )
+            try:
+                comment_events, comment_stats = await self.client.find_target_comments(
+                    dyn_id=dyn_id,
+                    target_uids=self.target_uids,
+                    credential=credential,
+                    cred_name=cred_name,
+                    max_pages=self.max_comment_pages,
+                    max_sub_pages=self.max_sub_comment_pages,
+                    sub_page_size=self.sub_comment_page_size,
+                    page_delay=self.request_delay,
+                )
+            except Exception as exc:
+                _tag_scan_exception(exc, "comment")
+                raise
             logger.debug("评论检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), comment_stats)
             await asyncio.sleep(self.request_delay)
 
@@ -453,7 +550,7 @@ class TopicUserMonitor:
             logger.debug("活动已被 SQLite 留档，跳过推送: %s", event_id)
             return False
 
-        self.recent_event_ids.add(event_id)
+        self._remember_event_id(event_id)
         self.total_found += 1
 
         label = EVENT_LABELS.get(event["event_type"], str(event["event_type"]))
@@ -465,8 +562,13 @@ class TopicUserMonitor:
             event["discovered_at"],
             _clip(event["content"], 120),
         )
-        message = format_event_message(event)
         event_table = event_table_for(event)
+        if not self.notifier.enabled:
+            self.archive.mark_event_notification_disabled(event_table, event_id)
+            logger.info("OneBot 未启用，活动仅写入 SQLite: event_id=%s", event_id)
+            return True
+
+        message = format_event_message(event)
         planned_image_path = ""
         if self._should_capture_comment_screenshot(event):
             planned_image_path = str(self._comment_screenshot_output_path(event))
@@ -483,7 +585,17 @@ class TopicUserMonitor:
                 self._schedule_notification_task(self._send_queued_notification(event_table, event_id), event_id)
         return True
 
+    def _remember_event_id(self, event_id: str) -> None:
+        if self.recent_event_cache_size <= 0 or event_id in self.recent_event_ids:
+            return
+        self.recent_event_ids.add(event_id)
+        self.recent_event_order.append(event_id)
+        while len(self.recent_event_order) > self.recent_event_cache_size:
+            self.recent_event_ids.discard(self.recent_event_order.popleft())
+
     async def _process_pending_notifications(self) -> None:
+        if not self.notifier.enabled:
+            return
         records = self.archive.get_pending_notifications(self.notification_retry_limit)
         if not records:
             return
@@ -521,8 +633,7 @@ class TopicUserMonitor:
     ) -> None:
         screenshot_path: Path | None = None
         try:
-            async with self.screenshot_semaphore:
-                screenshot_path = await self._maybe_capture_comment_screenshot(event)
+            screenshot_path = await self._capture_comment_screenshot_with_timeout(event)
 
             if screenshot_path:
                 event["screenshot_path"] = str(screenshot_path)
@@ -537,6 +648,24 @@ class TopicUserMonitor:
         if record:
             await self._send_notification_record(record)
 
+    async def _capture_comment_screenshot_with_timeout(self, event: dict[str, Any]) -> Path | None:
+        async def capture_with_worker() -> Path | None:
+            async with self.screenshot_semaphore:
+                return await self._maybe_capture_comment_screenshot(event)
+
+        try:
+            return await asyncio.wait_for(
+                capture_with_worker(),
+                timeout=self.screenshot_total_timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "评论截图超过总等待预算，立即降级为文字通知: event_id=%s timeout=%.1fs",
+                event.get("event_id"),
+                self.screenshot_total_timeout_seconds,
+            )
+            return None
+
     async def _send_notification_record(self, record: dict[str, Any]) -> None:
         outbox_id = int(record["outbox_id"])
         if outbox_id in self.active_notification_outbox_ids:
@@ -550,9 +679,11 @@ class TopicUserMonitor:
         try:
             image_path = record.get("image_path") or None
             if image_path and not Path(image_path).exists():
-                self.archive.mark_notification_failed(outbox_id, f"截图文件尚未生成: {image_path}", now_china_time())
-                logger.info("通知图片尚未生成，延后发送: outbox_id=%s image=%s", outbox_id, image_path)
-                return
+                logger.warning("通知截图文件不存在，自动降级为文字发送: outbox_id=%s image=%s", outbox_id, image_path)
+                self.archive.update_notification_image_path(outbox_id, "")
+                if record.get("event_table") == "comment_events":
+                    self.archive.update_comment_screenshot_path(str(record["event_id"]), "")
+                image_path = None
 
             async with self.notification_semaphore:
                 result = await self.notifier.send(str(record["message"]), image_path=image_path)
@@ -679,11 +810,12 @@ class TopicUserMonitor:
         logger.info("日志文件: %s", config.LOG_FILE)
         logger.info("活动留档数据库: %s", self.archive.path)
         logger.info(
-            "评论截图: %s | 目录: %s | retry=%s | attempt_timeout=%.1fs | retry_delay=%.1fs",
+            "评论截图: %s | 目录: %s | retry=%s | attempt_timeout=%.1fs | total_timeout=%.1fs | retry_delay=%.1fs",
             "启用" if self.comment_screenshot_enabled else "禁用",
             getattr(config, "SCREENSHOT_DIR", "N/A"),
             self.screenshot_retry_attempts,
             self.screenshot_attempt_timeout_seconds,
+            self.screenshot_total_timeout_seconds,
             self.screenshot_retry_delay_seconds,
         )
         logger.info("=" * 72)
@@ -940,9 +1072,26 @@ def _format_exception(exc: BaseException) -> str:
     return message if message else type(exc).__name__
 
 
+def _tag_scan_exception(exc: BaseException, stage: str) -> None:
+    try:
+        setattr(exc, "scan_stage", stage)
+    except Exception:
+        return
+
+
+def _scan_exception_stage(exc: BaseException) -> str:
+    return str(getattr(exc, "scan_stage", "dynamic"))
+
+
 async def async_main() -> None:
     setup_logging()
     monitor = TopicUserMonitor()
+    loop = asyncio.get_running_loop()
+    for stop_signal in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(stop_signal, monitor.request_stop, stop_signal.name)
+        except (NotImplementedError, RuntimeError):
+            logger.debug("当前平台不支持 asyncio 信号处理: %s", stop_signal.name)
     await monitor.run_forever()
 
 
