@@ -192,10 +192,11 @@ def test_dynamic_scan_failure_logs_dynamic_id_and_stage(caplog) -> None:
     monitor._scan_dynamic = fail_scan
     caplog.set_level(logging.WARNING)
 
-    result = asyncio.run(monitor._scan_dynamics([{"id_str": "123456789012345678"}]))
+    result = asyncio.run(monitor._scan_dynamics([(7, {"id_str": "123456789012345678"})]))
 
-    assert result == (0, 0)
+    assert result == (0, 0, None)
     assert "round=42" in caplog.text
-    assert "index=1/1" in caplog.text
+    assert "depth=7" in caplog.text
+    assert "batch=1" in caplog.text
     assert "dyn=123456789012.." in caplog.text
     assert "stage=comment" in caplog.text

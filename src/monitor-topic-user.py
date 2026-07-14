@@ -38,34 +38,44 @@ class TopicUserMonitor:
         self.target_uids = [int(uid) for uid in config.TARGET_UIDS]
         self.check_interval = int(config.CHECK_INTERVAL)
         self.request_delay = float(config.REQUEST_DELAY)
-        self.dynamic_limit_base = max(1, int(config.DYNAMIC_LIMIT))
-        self.dynamic_limit = self.dynamic_limit_base
-        self.dynamic_limit_adaptive = bool(getattr(config, "ENABLE_ADAPTIVE_DYNAMIC_LIMIT", True))
-        self.dynamic_limit_max = max(
-            self.dynamic_limit_base,
-            int(getattr(config, "DYNAMIC_LIMIT_MAX", 50)),
+        self.dynamic_hot_size = max(1, int(getattr(config, "DYNAMIC_HOT_SIZE", 20)))
+        self.dynamic_patrol_size = max(1, int(getattr(config, "DYNAMIC_PATROL_SIZE", 10)))
+        self.dynamic_patrol_overlap = min(
+            self.dynamic_patrol_size - 1,
+            max(0, int(getattr(config, "DYNAMIC_PATROL_OVERLAP", 2))),
         )
-        self.dynamic_limit_step = max(1, int(getattr(config, "DYNAMIC_LIMIT_STEP", 10)))
-        self.dynamic_limit_burst = min(
-            self.dynamic_limit_max,
-            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_BURST", 50))),
+        self.dynamic_active_size = max(1, int(getattr(config, "DYNAMIC_ACTIVE_SIZE", 30)))
+        self.dynamic_active_overlap = min(
+            self.dynamic_active_size - 1,
+            max(0, int(getattr(config, "DYNAMIC_ACTIVE_OVERLAP", 5))),
         )
-        self.dynamic_limit_peak = min(
-            self.dynamic_limit_max,
-            max(self.dynamic_limit_base, int(getattr(config, "DYNAMIC_LIMIT_PEAK", 50))),
+        self.dynamic_active_timeout_seconds = max(
+            60.0,
+            float(getattr(config, "DYNAMIC_ACTIVE_TIMEOUT_SECONDS", 30 * 60)),
         )
-        self.dynamic_peak_hours = _normalize_hours(getattr(config, "DYNAMIC_PEAK_HOURS", []))
-        self.dynamic_expand_tail_age_minutes = max(0.0, float(getattr(config, "DYNAMIC_EXPAND_TAIL_AGE_MINUTES", 60)))
-        self.dynamic_shrink_tail_age_minutes = max(
-            self.dynamic_expand_tail_age_minutes,
-            float(getattr(config, "DYNAMIC_SHRINK_TAIL_AGE_MINUTES", 240)),
+        self.dynamic_sentinel_size = max(0, int(getattr(config, "DYNAMIC_SENTINEL_SIZE", 5)))
+        self.dynamic_sentinel_interval_seconds = max(
+            1.0,
+            float(getattr(config, "DYNAMIC_SENTINEL_INTERVAL_SECONDS", 60)),
         )
-        self.dynamic_limit_burst_rounds = max(1, int(getattr(config, "DYNAMIC_LIMIT_BURST_ROUNDS", 3)))
-        self.dynamic_limit_decay_rounds = max(1, int(getattr(config, "DYNAMIC_LIMIT_DECAY_ROUNDS", 6)))
+        self.dynamic_max_age_minutes = max(
+            60.0,
+            float(getattr(config, "DYNAMIC_MAX_AGE_HOURS", 24)) * 60,
+        )
+        self.dynamic_feed_limit_max = max(
+            self.dynamic_hot_size + self.dynamic_patrol_size,
+            int(getattr(config, "DYNAMIC_FEED_LIMIT_MAX", 240)),
+        )
+        self.dynamic_fetch_margin = max(0, int(getattr(config, "DYNAMIC_FETCH_MARGIN", 20)))
         self.dynamic_page_delay = max(0.0, float(getattr(config, "DYNAMIC_PAGE_DELAY", min(self.request_delay, 0.3))))
-        self.dynamic_limit_quiet_rounds = 0
-        self.dynamic_limit_burst_until_round = 0
-        self.check_workers = max(1, int(getattr(config, "CHECK_WORKERS", 3)))
+        self.check_workers = max(1, int(getattr(config, "DYNAMIC_SCAN_WORKERS", 5)))
+        self.dynamic_patrol_anchor_id = ""
+        self.dynamic_patrol_anchor_depth = self.dynamic_hot_size + 1
+        self.dynamic_active_anchor_id = ""
+        self.dynamic_active_anchor_depth = 1
+        self.dynamic_active_last_hit_at = 0.0
+        self.dynamic_active_last_sentinel_at = 0.0
+        self.dynamic_active_exhausted = False
         self.max_reaction_pages = int(getattr(config, "MAX_REACTION_PAGES", 1))
         self.max_comment_pages = int(getattr(config, "MAX_COMMENT_PAGES", 1))
         self.max_sub_comment_pages = int(getattr(config, "MAX_SUB_COMMENT_PAGES", 1))
@@ -191,7 +201,9 @@ class TopicUserMonitor:
         logger.info("【第 %s 轮检查】开始", self.total_checks)
         await self._process_pending_notifications()
 
-        dynamic_limit = self._select_dynamic_limit()
+        now = time.time()
+        active_mode = self._dynamic_active(now)
+        dynamic_limit = self._dynamic_fetch_limit(active_mode)
         dynamics = await self.client.get_topic_latest_dynamics(self.topic_id, dynamic_limit, page_delay=self.dynamic_page_delay)
         await asyncio.sleep(self.request_delay)
 
@@ -199,33 +211,57 @@ class TopicUserMonitor:
             logger.warning("本轮未获取到动态，跳过深度检查")
             return
 
-        logger.info("本轮候选动态 ID: %s", ", ".join(_dynamic_id(item) for item in dynamics[:10]))
+        candidates, selection = self._select_dynamic_candidates(
+            dynamics,
+            requested_limit=dynamic_limit,
+            active_mode=active_mode,
+            now=now,
+        )
         logger.info(
-            "本轮动态窗口: requested=%s got=%s tail_age=%s",
+            "本轮滑动窗口: mode=%s requested=%s fetched=%s candidates=%s hot=%s patrol=%s pursuit=%s sentinel=%s range=%s tail_age=%s",
+            selection["mode"],
             dynamic_limit,
             len(dynamics),
-            _format_age_minutes(_oldest_dynamic_age_minutes(dynamics)),
+            len(candidates),
+            selection["hot"],
+            selection["patrol"],
+            selection["pursuit"],
+            selection["sentinel"],
+            _format_depth_range(candidates),
+            _format_age_minutes(_oldest_dynamic_age_minutes([item for _, item in candidates])),
         )
 
+        if not candidates:
+            logger.info("本轮没有到期的动态候选，等待下一轮")
+            return
+
         scan_started = time.time()
-        candidate_count, new_count = await self._scan_dynamics(dynamics)
+        candidate_count, new_count, deepest_new_depth = await self._scan_dynamics(candidates)
         scan_elapsed = time.time() - scan_started
+        self._commit_dynamic_selection(selection, now)
         logger.info(
             "并发查询完成 | workers=%s | 候选动态=%s | 候选活动=%s | 查询耗时=%.1fs",
-            min(self.check_workers, len(dynamics)),
-            len(dynamics),
+            min(self.check_workers, len(candidates)),
+            len(candidates),
             candidate_count,
             scan_elapsed,
         )
 
-        self._tune_dynamic_limit(dynamic_limit, dynamics, candidate_hit_count=candidate_count, new_count=new_count)
+        if new_count > 0 and deepest_new_depth is not None:
+            self._record_dynamic_hit(
+                dynamics,
+                deepest_new_depth,
+                was_active=active_mode,
+            )
 
         elapsed = time.time() - check_start
         cred_usage = ", ".join(f"{name}:{count}" for name, count in self.cred_manager.get_stats())
         logger.info(
-            "【第 %s 轮检查】结束 | 新活动=%s | 候选动态=%s | 耗时=%.1fs | 累计活动=%s | 历史事件=%s | 账号使用=[%s]",
+            "【第 %s 轮检查】结束 | mode=%s | 新活动=%s | 候选动态=%s | 拉取动态=%s | 耗时=%.1fs | 累计活动=%s | 历史事件=%s | 账号使用=[%s]",
             self.total_checks,
+            selection["mode"],
             new_count,
+            len(candidates),
             len(dynamics),
             elapsed,
             self.total_found,
@@ -233,101 +269,217 @@ class TopicUserMonitor:
             cred_usage,
         )
 
-    def _select_dynamic_limit(self) -> int:
-        if not self.dynamic_limit_adaptive:
-            return self.dynamic_limit_base
-
-        floor = self._dynamic_limit_floor()
-        if self.dynamic_limit < floor:
-            old_limit = self.dynamic_limit
-            self.dynamic_limit = floor
-            logger.info("动态窗口升至保底值: %s -> %s", old_limit, self.dynamic_limit)
-        return min(self.dynamic_limit, self.dynamic_limit_max)
-
-    def _dynamic_limit_floor(self) -> int:
-        floor = self.dynamic_limit_base
-        if self._is_dynamic_peak_hour():
-            floor = max(floor, self.dynamic_limit_peak)
-        if self.total_checks <= self.dynamic_limit_burst_until_round:
-            floor = max(floor, self.dynamic_limit_burst)
-        return min(floor, self.dynamic_limit_max)
-
-    def _is_dynamic_peak_hour(self) -> bool:
-        if not self.dynamic_peak_hours:
+    def _dynamic_active(self, now: float) -> bool:
+        if self.dynamic_active_last_hit_at <= 0:
             return False
-        return int(now_china_time()[11:13]) in self.dynamic_peak_hours
+        if now - self.dynamic_active_last_hit_at <= self.dynamic_active_timeout_seconds:
+            return True
 
-    def _tune_dynamic_limit(
+        logger.info(
+            "动态追赶会话结束: quiet=%.1fmin timeout=%.1fmin",
+            (now - self.dynamic_active_last_hit_at) / 60,
+            self.dynamic_active_timeout_seconds / 60,
+        )
+        self.dynamic_active_anchor_id = ""
+        self.dynamic_active_anchor_depth = 1
+        self.dynamic_active_last_hit_at = 0.0
+        self.dynamic_active_last_sentinel_at = 0.0
+        self.dynamic_active_exhausted = False
+        return False
+
+    def _dynamic_fetch_limit(self, active_mode: bool) -> int:
+        if active_mode:
+            if self.dynamic_active_exhausted:
+                target_depth = self.dynamic_patrol_anchor_depth + self.dynamic_patrol_size + self.dynamic_fetch_margin
+                return min(self.dynamic_feed_limit_max, max(self.dynamic_sentinel_size, target_depth))
+            target_depth = self.dynamic_active_anchor_depth + self.dynamic_active_size + self.dynamic_fetch_margin
+            return min(self.dynamic_feed_limit_max, max(self.dynamic_sentinel_size, target_depth))
+
+        target_depth = self.dynamic_patrol_anchor_depth + self.dynamic_patrol_size + self.dynamic_fetch_margin
+        return min(self.dynamic_feed_limit_max, max(self.dynamic_hot_size, target_depth))
+
+    def _select_dynamic_candidates(
         self,
-        fetched_limit: int,
         dynamics: list[dict[str, Any]],
-        candidate_hit_count: int,
-        new_count: int,
-    ) -> None:
-        if not self.dynamic_limit_adaptive:
+        requested_limit: int,
+        active_mode: bool,
+        now: float,
+    ) -> tuple[list[tuple[int, dict[str, Any]]], dict[str, Any]]:
+        if active_mode:
+            return self._select_active_candidates(dynamics, requested_limit, now)
+        return self._select_normal_candidates(dynamics, requested_limit)
+
+    def _select_normal_candidates(
+        self,
+        dynamics: list[dict[str, Any]],
+        requested_limit: int,
+    ) -> tuple[list[tuple[int, dict[str, Any]]], dict[str, Any]]:
+        hot = [(index, item) for index, item in enumerate(dynamics[: self.dynamic_hot_size], start=1)]
+        patrol, patrol_state = self._select_patrol_candidates(dynamics, requested_limit)
+        candidates = _merge_dynamic_candidates(hot, patrol)
+
+        return candidates, {
+            "mode": "normal",
+            "hot": len(hot),
+            "patrol": len(patrol),
+            "pursuit": 0,
+            "sentinel": 0,
+            "patrol_due": True,
+            **patrol_state,
+        }
+
+    def _select_patrol_candidates(
+        self,
+        dynamics: list[dict[str, Any]],
+        requested_limit: int,
+    ) -> tuple[list[tuple[int, dict[str, Any]]], dict[str, Any]]:
+        patrol_start = _find_dynamic_index(
+            dynamics,
+            self.dynamic_patrol_anchor_id,
+            self.dynamic_patrol_anchor_depth - 1,
+        )
+        patrol_start = max(self.dynamic_hot_size, patrol_start)
+        patrol = _take_dynamic_range(
+            dynamics,
+            patrol_start,
+            self.dynamic_patrol_size,
+            self.dynamic_max_age_minutes,
+        )
+        reached_boundary = _range_reached_boundary(
+            dynamics,
+            patrol_start,
+            len(patrol),
+            self.dynamic_patrol_size,
+            requested_limit,
+            self.dynamic_max_age_minutes,
+        )
+        next_anchor_id = ""
+        next_anchor_depth = self.dynamic_hot_size + 1
+        if not reached_boundary and patrol:
+            next_start = patrol_start + max(1, len(patrol) - self.dynamic_patrol_overlap)
+            next_anchor_id = _dynamic_id(dynamics[next_start]) if next_start < len(dynamics) else ""
+            next_anchor_depth = next_start + 1
+
+        return patrol, {
+            "next_anchor_id": next_anchor_id,
+            "next_anchor_depth": next_anchor_depth,
+            "reached_boundary": reached_boundary,
+        }
+
+    def _select_active_candidates(
+        self,
+        dynamics: list[dict[str, Any]],
+        requested_limit: int,
+        now: float,
+    ) -> tuple[list[tuple[int, dict[str, Any]]], dict[str, Any]]:
+        sentinel: list[tuple[int, dict[str, Any]]] = []
+        sentinel_due = (
+            self.dynamic_sentinel_size > 0
+            and now - self.dynamic_active_last_sentinel_at >= self.dynamic_sentinel_interval_seconds
+        )
+        if sentinel_due:
+            sentinel = [(index, item) for index, item in enumerate(dynamics[: self.dynamic_sentinel_size], start=1)]
+
+        pursuit: list[tuple[int, dict[str, Any]]] = []
+        patrol: list[tuple[int, dict[str, Any]]] = []
+        patrol_state: dict[str, Any] = {}
+        next_anchor_id = self.dynamic_active_anchor_id
+        next_anchor_depth = self.dynamic_active_anchor_depth
+        reached_boundary = self.dynamic_active_exhausted
+        if not self.dynamic_active_exhausted:
+            pursuit_start = _find_dynamic_index(
+                dynamics,
+                self.dynamic_active_anchor_id,
+                self.dynamic_active_anchor_depth - 1,
+            )
+            pursuit = _take_dynamic_range(
+                dynamics,
+                pursuit_start,
+                self.dynamic_active_size,
+                self.dynamic_max_age_minutes,
+            )
+            reached_boundary = _range_reached_boundary(
+                dynamics,
+                pursuit_start,
+                len(pursuit),
+                self.dynamic_active_size,
+                requested_limit,
+                self.dynamic_max_age_minutes,
+            )
+
+        if self.dynamic_active_exhausted:
+            patrol, patrol_state = self._select_patrol_candidates(dynamics, requested_limit)
+
+        return _merge_dynamic_candidates(sentinel, pursuit, patrol), {
+            "mode": "active",
+            "hot": 0,
+            "patrol": len(patrol),
+            "pursuit": len(pursuit),
+            "sentinel": len(sentinel),
+            "patrol_due": bool(patrol),
+            "next_anchor_id": next_anchor_id,
+            "next_anchor_depth": next_anchor_depth,
+            "reached_boundary": reached_boundary,
+            "sentinel_due": sentinel_due,
+            **patrol_state,
+        }
+
+    def _commit_dynamic_selection(self, selection: dict[str, Any], now: float) -> None:
+        if selection["mode"] == "normal":
+            self._commit_patrol_selection(selection)
             return
 
-        tail_age = _oldest_dynamic_age_minutes(dynamics)
-        new_activity_pressure = new_count > 0
-        feed_pressure = (
-            len(dynamics) >= fetched_limit
-            and tail_age is not None
-            and tail_age <= self.dynamic_expand_tail_age_minutes
-        )
+        if selection.get("patrol_due"):
+            self._commit_patrol_selection(selection)
+        if selection.get("sentinel_due"):
+            self.dynamic_active_last_sentinel_at = now
+        self.dynamic_active_anchor_id = str(selection["next_anchor_id"])
+        self.dynamic_active_anchor_depth = int(selection["next_anchor_depth"])
+        reached_boundary = bool(selection["reached_boundary"])
+        if reached_boundary and not self.dynamic_active_exhausted:
+            logger.info("动态追赶到达边界")
+        self.dynamic_active_exhausted = reached_boundary
 
-        if new_activity_pressure:
-            self.dynamic_limit_burst_until_round = self.total_checks + self.dynamic_limit_burst_rounds
+    def _commit_patrol_selection(self, selection: dict[str, Any]) -> None:
+        self.dynamic_patrol_anchor_id = str(selection.get("next_anchor_id", ""))
+        self.dynamic_patrol_anchor_depth = int(selection.get("next_anchor_depth", self.dynamic_hot_size + 1))
 
-        target_limit = self.dynamic_limit
-        reasons: list[str] = []
-        if new_activity_pressure and target_limit < self.dynamic_limit_burst:
-            target_limit = self.dynamic_limit_burst
-            reasons.append("发现新通知")
-        if feed_pressure:
-            target_limit = max(target_limit, min(self.dynamic_limit_max, self.dynamic_limit + self.dynamic_limit_step))
-            reasons.append(f"尾部覆盖仅{_format_age_minutes(tail_age)}")
-
-        if target_limit > self.dynamic_limit:
-            old_limit = self.dynamic_limit
-            self.dynamic_limit = min(target_limit, self.dynamic_limit_max)
-            self.dynamic_limit_quiet_rounds = 0
+    def _record_dynamic_hit(
+        self,
+        dynamics: list[dict[str, Any]],
+        deepest_new_depth: int,
+        was_active: bool,
+    ) -> None:
+        now = time.time()
+        self.dynamic_active_last_hit_at = now
+        hit_index = min(max(0, deepest_new_depth - 1), len(dynamics) - 1)
+        pursuit_start = max(0, hit_index - self.dynamic_active_overlap)
+        self.dynamic_active_anchor_id = _dynamic_id(dynamics[pursuit_start])
+        self.dynamic_active_anchor_depth = pursuit_start + 1
+        self.dynamic_active_exhausted = False
+        if was_active:
             logger.info(
-                "动态窗口扩大: %s -> %s | reason=%s | tail_age=%s | hits=%s new=%s",
-                old_limit,
-                self.dynamic_limit,
-                ",".join(reasons),
-                _format_age_minutes(tail_age),
-                candidate_hit_count,
-                new_count,
+                "动态追赶锚点更新: hit_depth=%s start_depth=%s timeout=%.1fmin",
+                deepest_new_depth,
+                self.dynamic_active_anchor_depth,
+                self.dynamic_active_timeout_seconds / 60,
             )
             return
 
-        floor = self._dynamic_limit_floor()
-        can_shrink = self.dynamic_limit > floor and (tail_age is None or tail_age >= self.dynamic_shrink_tail_age_minutes)
-        if can_shrink:
-            self.dynamic_limit_quiet_rounds += 1
-            if self.dynamic_limit_quiet_rounds >= self.dynamic_limit_decay_rounds:
-                old_limit = self.dynamic_limit
-                self.dynamic_limit = max(floor, self.dynamic_limit - self.dynamic_limit_step)
-                self.dynamic_limit_quiet_rounds = 0
-                logger.info(
-                    "动态窗口回落: %s -> %s | tail_age=%s | quiet_rounds=%s",
-                    old_limit,
-                    self.dynamic_limit,
-                    _format_age_minutes(tail_age),
-                    self.dynamic_limit_decay_rounds,
-                )
-            return
+        self.dynamic_active_last_sentinel_at = now
+        logger.info(
+            "动态追赶会话启动: hit_depth=%s start_depth=%s timeout=%.1fmin",
+            deepest_new_depth,
+            self.dynamic_active_anchor_depth,
+            self.dynamic_active_timeout_seconds / 60,
+        )
 
-        if feed_pressure or new_activity_pressure:
-            self.dynamic_limit_quiet_rounds = 0
-
-    async def _scan_dynamics(self, dynamics: list[dict[str, Any]]) -> tuple[int, int]:
+    async def _scan_dynamics(self, dynamics: list[tuple[int, dict[str, Any]]]) -> tuple[int, int, int | None]:
         total = len(dynamics)
         worker_count = min(self.check_workers, total)
         queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue()
-        for index, dyn_item in enumerate(dynamics, start=1):
-            queue.put_nowait((index, dyn_item))
+        for depth, dyn_item in dynamics:
+            queue.put_nowait((depth, dyn_item))
 
         stop_event = asyncio.Event()
         results: list[tuple[int, int, int]] = []
@@ -351,7 +503,7 @@ class TopicUserMonitor:
                     stop_event.set()
                     risk_errors.append(exc)
                     logger.error(
-                        "动态查询触发 API 错误，停止未开始的任务: round=%s worker=%s index=%s/%s dyn=%s stage=%s error=%s",
+                        "动态查询触发 API 错误，停止未开始的任务: round=%s worker=%s depth=%s batch=%s dyn=%s stage=%s error=%s",
                         self.total_checks,
                         worker_id,
                         index,
@@ -366,7 +518,7 @@ class TopicUserMonitor:
                         stop_event.set()
                         risk_errors.append(exc)
                         logger.error(
-                            "动态查询触发风险信号，停止未开始的任务: round=%s worker=%s index=%s/%s dyn=%s stage=%s error=%s",
+                            "动态查询触发风险信号，停止未开始的任务: round=%s worker=%s depth=%s batch=%s dyn=%s stage=%s error=%s",
                             self.total_checks,
                             worker_id,
                             index,
@@ -378,7 +530,7 @@ class TopicUserMonitor:
                         )
                     else:
                         logger.warning(
-                            "动态查询失败: round=%s worker=%s index=%s/%s dyn=%s stage=%s error=%s",
+                            "动态查询失败: round=%s worker=%s depth=%s batch=%s dyn=%s stage=%s error=%s",
                             self.total_checks,
                             worker_id,
                             index,
@@ -400,18 +552,19 @@ class TopicUserMonitor:
 
         candidate_count = sum(item[1] for item in results)
         new_count = sum(item[2] for item in results)
-        return candidate_count, new_count
+        deepest_new_depth = max((item[0] for item in results if item[2] > 0), default=None)
+        return candidate_count, new_count, deepest_new_depth
 
-    async def _scan_dynamic(self, index: int, total: int, dyn_item: dict[str, Any], worker_id: int) -> list[dict[str, Any]]:
+    async def _scan_dynamic(self, depth: int, total: int, dyn_item: dict[str, Any], worker_id: int) -> list[dict[str, Any]]:
         context = extract_dynamic_context(dyn_item)
         dyn_id = context["dynamic_id"]
         if not dyn_id:
-            logger.info("跳过缺少动态 ID 的候选项: index=%s/%s", index, total)
+            logger.info("跳过缺少动态 ID 的候选项: depth=%s batch=%s", depth, total)
             return []
 
         logger.debug(
-            "检查动态 %s/%s | worker=%s | dyn=%s | author=%s(%s) | pub=%s | stat=%s | text=%s",
-            index,
+            "检查动态 depth=%s batch=%s | worker=%s | dyn=%s | author=%s(%s) | pub=%s | stat=%s | text=%s",
+            depth,
             total,
             worker_id,
             _short_dyn_id(dyn_id),
@@ -781,23 +934,24 @@ class TopicUserMonitor:
         logger.info("目标用户 UID: %s", self.target_uids)
         logger.info("检查间隔: %s 秒 | 请求延迟: %s 秒", self.check_interval, self.request_delay)
         logger.info(
-            "基础动态窗口: %s | 并发 worker: %s | 互动页预算: %s | 评论页预算: %s | 子评论页预算: %s",
-            self.dynamic_limit_base,
+            "滑动动态窗口: hot=%s patrol=%s overlap=%s active=%s overlap=%s sentinel=%s/%ss max_age=%.0fh fetch_max=%s",
+            self.dynamic_hot_size,
+            self.dynamic_patrol_size,
+            self.dynamic_patrol_overlap,
+            self.dynamic_active_size,
+            self.dynamic_active_overlap,
+            self.dynamic_sentinel_size,
+            self.dynamic_sentinel_interval_seconds,
+            self.dynamic_max_age_minutes / 60,
+            self.dynamic_feed_limit_max,
+        )
+        logger.info(
+            "动态深查 worker: %s | active_timeout=%.0fmin | 互动页预算: %s | 评论页预算: %s | 子评论页预算: %s",
             self.check_workers,
+            self.dynamic_active_timeout_seconds / 60,
             self.max_reaction_pages,
             self.max_comment_pages,
             self.max_sub_comment_pages,
-        )
-        logger.info(
-            "动态窗口自适应: %s | max=%s | step=%s | burst=%s | peak=%s | peak_hours=%s | expand_tail<=%.0fmin | shrink_tail>=%.0fmin",
-            "启用" if self.dynamic_limit_adaptive else "禁用",
-            self.dynamic_limit_max,
-            self.dynamic_limit_step,
-            self.dynamic_limit_burst,
-            self.dynamic_limit_peak,
-            sorted(self.dynamic_peak_hours),
-            self.dynamic_expand_tail_age_minutes,
-            self.dynamic_shrink_tail_age_minutes,
         )
         logger.info("凭据数量: %s | 多账号轮询: %s", len(self.cred_manager.credentials), "启用" if config.USE_MULTI_CREDENTIAL else "禁用")
         logger.info(
@@ -903,30 +1057,6 @@ def base_event(context: dict[str, Any], topic_id: int) -> dict[str, Any]:
             "forward": context["stat_forward"],
         },
     }
-
-
-def _normalize_hours(value: Any) -> set[int]:
-    if value is None:
-        return set()
-    if isinstance(value, str):
-        parts: list[Any] = [part.strip() for part in value.split(",") if part.strip()]
-    elif isinstance(value, (int, float)):
-        parts = [value]
-    else:
-        try:
-            parts = list(value)
-        except TypeError:
-            parts = []
-
-    hours: set[int] = set()
-    for part in parts:
-        try:
-            hour = int(part)
-        except (TypeError, ValueError):
-            continue
-        if 0 <= hour <= 23:
-            hours.add(hour)
-    return hours
 
 
 def _oldest_dynamic_age_minutes(dynamics: list[dict[str, Any]]) -> float | None:
@@ -1058,13 +1188,83 @@ def _dynamic_id(dyn_item: dict[str, Any]) -> str:
     return str(dyn_item.get("id_str") or dyn_item.get("id") or "")
 
 
+def _find_dynamic_index(
+    dynamics: list[dict[str, Any]],
+    anchor_id: str,
+    fallback_index: int,
+) -> int:
+    if anchor_id:
+        for index, item in enumerate(dynamics):
+            if _dynamic_id(item) == anchor_id:
+                return index
+    if not dynamics:
+        return 0
+    return min(max(0, fallback_index), len(dynamics) - 1)
+
+
+def _take_dynamic_range(
+    dynamics: list[dict[str, Any]],
+    start: int,
+    count: int,
+    max_age_minutes: float,
+) -> list[tuple[int, dict[str, Any]]]:
+    selected: list[tuple[int, dict[str, Any]]] = []
+    for index in range(max(0, start), min(len(dynamics), max(0, start) + max(0, count))):
+        item = dynamics[index]
+        age = _dynamic_age_minutes(extract_dynamic_context(item))
+        if age is not None and age > max_age_minutes:
+            break
+        selected.append((index + 1, item))
+    return selected
+
+
+def _merge_dynamic_candidates(
+    *groups: list[tuple[int, dict[str, Any]]],
+) -> list[tuple[int, dict[str, Any]]]:
+    merged: list[tuple[int, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    for group in groups:
+        for depth, item in group:
+            dyn_id = _dynamic_id(item)
+            key = dyn_id or f"depth:{depth}"
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            merged.append((depth, item))
+    return merged
+
+
+def _range_reached_boundary(
+    dynamics: list[dict[str, Any]],
+    start: int,
+    selected_count: int,
+    requested_count: int,
+    fetched_limit: int,
+    max_age_minutes: float,
+) -> bool:
+    next_index = max(0, start) + selected_count
+    if selected_count < requested_count:
+        return True
+    if next_index >= len(dynamics):
+        return True
+    next_age = _dynamic_age_minutes(extract_dynamic_context(dynamics[next_index]))
+    return next_age is not None and next_age > max_age_minutes
+
+
+def _format_depth_range(candidates: list[tuple[int, dict[str, Any]]]) -> str:
+    if not candidates:
+        return "-"
+    depths = [depth for depth, _ in candidates]
+    return f"{min(depths)}-{max(depths)}"
+
+
 def _short_dyn_id(dyn_id: str) -> str:
     return f"{dyn_id[:12]}.." if len(dyn_id) > 12 else dyn_id
 
 
 def _is_risk_exception(exc: Exception) -> bool:
     text = f"{type(exc).__name__}: {exc}".lower()
-    return any(marker in text for marker in ("412", "429", "403", "验证码", "captcha", "login", "登录", "未登录"))
+    return any(marker in text for marker in ("-352", "-412", "-509", "412", "429", "403", "验证码", "captcha", "login", "登录", "未登录"))
 
 
 def _format_exception(exc: BaseException) -> str:

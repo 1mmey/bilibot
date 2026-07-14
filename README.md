@@ -134,26 +134,28 @@ TARGET_UIDS = [123456789]
 ```python
 CHECK_INTERVAL = 5
 REQUEST_DELAY = 0.5
-CHECK_WORKERS = 3
+DYNAMIC_SCAN_WORKERS = 5
 USE_MULTI_CREDENTIAL = True
 ```
 
-动态窗口：
+滑动动态窗口：
 
 ```python
-DYNAMIC_LIMIT = 20
+DYNAMIC_HOT_SIZE = 20
+DYNAMIC_PATROL_SIZE = 10
+DYNAMIC_PATROL_OVERLAP = 2
+DYNAMIC_ACTIVE_SIZE = 30
+DYNAMIC_ACTIVE_OVERLAP = 5
+DYNAMIC_ACTIVE_TIMEOUT_SECONDS = 1800
+DYNAMIC_SENTINEL_SIZE = 5
+DYNAMIC_SENTINEL_INTERVAL_SECONDS = 60
+DYNAMIC_MAX_AGE_HOURS = 24
+DYNAMIC_FEED_LIMIT_MAX = 240
+DYNAMIC_FETCH_MARGIN = 20
 DYNAMIC_PAGE_DELAY = 0.3
-ENABLE_ADAPTIVE_DYNAMIC_LIMIT = True
-DYNAMIC_LIMIT_MAX = 50
-DYNAMIC_LIMIT_STEP = 10
-DYNAMIC_LIMIT_BURST = 50
-DYNAMIC_LIMIT_BURST_ROUNDS = 3
-DYNAMIC_LIMIT_DECAY_ROUNDS = 6
-DYNAMIC_EXPAND_TAIL_AGE_MINUTES = 60
-DYNAMIC_SHRINK_TAIL_AGE_MINUTES = 240
-DYNAMIC_PEAK_HOURS = [13, 14, 15, 22]
-DYNAMIC_LIMIT_PEAK = 50
 ```
+
+常态模式每轮并行检查最新 20 条和一个向旧移动的 10 条巡航批次；命中新活动后，改为围绕最旧命中点重复检查 30 条，只有出现更旧的新命中才继续向旧移动，并每 60 秒检查最新 5 条作为哨兵。追赶到 24 小时边界后会继续运行 10 条旧区巡航兜底，不会在会话超时前停止旧区检查。
 
 互动和评论页预算：
 
@@ -197,6 +199,15 @@ ACTIVITY_DB_FILE = PROJECT_ROOT / "data" / "activity_events.sqlite3"
 - `notification_outbox`：通知队列。发送失败的通知会保留为 `failed`，后续轮次会按退避策略补发。
 
 旧版 `data/activity_events.jsonl` 不再读取，如确认无用可以删除。
+
+## 测试
+
+```powershell
+python -m pytest -q
+python -m pytest tests/test_behavior_simulation.py -q
+```
+
+`test_behavior_simulation.py` 会离线模拟两类目标用户行为：间隔较长的零散互动，以及 5–20 分钟内从新动态逐渐操作到旧动态的大批量会话。测试不访问 B 站，断言所有模拟互动均被发现，并检查平均、P95 和最大发现延迟。
 
 ## OneBot/NapCat 推送
 

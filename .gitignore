@@ -67,5 +67,6 @@ Thumbs.db
 # 捕获的数据
 captures*/
 *.csv
+speedtest/results/
 
 AGENTS.md
