@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import json
 import logging
 import re
+import time
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 logger = logging.getLogger(__name__)
@@ -17,6 +22,484 @@ SCREENSHOT_FONT_FAMILY = (
 )
 
 COMMENT_SELECTORS = "bili-comment-thread-renderer, bili-comment-renderer, bili-comment-reply-renderer"
+FALLBACK_VIEWPORT_WIDTH = 1200
+FALLBACK_MIN_HEIGHT = 306
+
+
+@dataclass
+class _ScreenshotWorkerSlot:
+    worker_id: int
+    context: Any | None = None
+    page: Any | None = None
+    browser_generation: int = -1
+    completed_captures: int = 0
+    credential_key: str = ""
+
+
+class CommentScreenshotBrowserPool:
+    """Keep Chromium and a small set of isolated screenshot pages warm."""
+
+    def __init__(
+        self,
+        workers: int = 2,
+        viewport_width: int = 1000,
+        viewport_height: int = 1400,
+        device_scale_factor: int = 2,
+        block_media: bool = True,
+        page_recycle_after: int = 50,
+    ):
+        self.workers = max(1, int(workers))
+        self.viewport_width = int(viewport_width)
+        self.viewport_height = int(viewport_height)
+        self.device_scale_factor = int(device_scale_factor)
+        self.block_media = bool(block_media)
+        self.page_recycle_after = max(0, int(page_recycle_after))
+
+        self._start_lock = asyncio.Lock()
+        self._playwright: Any | None = None
+        self._browser: Any | None = None
+        self._browser_generation = 0
+        self._closed = False
+        self._fallback_lock = asyncio.Lock()
+        self._slots = [_ScreenshotWorkerSlot(index) for index in range(1, self.workers + 1)]
+        self._available: asyncio.Queue[_ScreenshotWorkerSlot] = asyncio.Queue()
+        for slot in self._slots:
+            self._available.put_nowait(slot)
+
+    async def start(self) -> None:
+        await self._ensure_browser()
+        await asyncio.gather(*(self._prepare_slot(slot) for slot in self._slots))
+        logger.info(
+            "评论截图浏览器池就绪: workers=%s persistent_browser=true block_media=%s page_recycle_after=%s",
+            self.workers,
+            self.block_media,
+            self.page_recycle_after,
+        )
+
+    async def close(self) -> None:
+        async with self._start_lock:
+            self._closed = True
+            for slot in self._slots:
+                await self._close_slot(slot, close_context=True)
+            if self._browser is not None:
+                with suppress(Exception):
+                    await self._browser.close()
+                self._browser = None
+            if self._playwright is not None:
+                with suppress(Exception):
+                    await self._playwright.stop()
+                self._playwright = None
+        logger.info("评论截图浏览器池已关闭")
+
+    async def capture(
+        self,
+        dynamic_url: str,
+        comment_text: str,
+        output_path: str | Path,
+        credential_file: str | Path,
+        comment_id: str = "",
+        comment_level: str = "",
+        root_comment_id: str = "",
+        timeout_ms: int = 20000,
+        event_id: str = "",
+        queue_timeout_seconds: float | None = None,
+        execution_timeout_seconds: float | None = None,
+    ) -> Path:
+        await self._ensure_browser()
+        queue_started = time.perf_counter()
+        try:
+            if queue_timeout_seconds is None:
+                slot = await self._available.get()
+            else:
+                slot = await asyncio.wait_for(
+                    self._available.get(),
+                    timeout=max(0.001, float(queue_timeout_seconds)),
+                )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "等待评论截图 worker 超时: event_id=%s timeout=%.2fs busy=%s/%s",
+                event_id or "-",
+                float(queue_timeout_seconds or 0),
+                self.workers - self._available.qsize(),
+                self.workers,
+            )
+            raise TimeoutError(f"等待截图 worker 超过 {float(queue_timeout_seconds or 0):.1f}s") from None
+        queue_wait = time.perf_counter() - queue_started
+        trace: dict[str, Any] = {
+            "event_id": event_id,
+            "worker_id": slot.worker_id,
+            "stage": "worker_prepare",
+            "started": time.perf_counter(),
+            "queue_wait": queue_wait,
+        }
+        try:
+            capture_coro = self._capture_with_slot(
+                slot=slot,
+                trace=trace,
+                dynamic_url=dynamic_url,
+                comment_text=comment_text,
+                output_path=output_path,
+                credential_file=credential_file,
+                comment_id=comment_id,
+                comment_level=comment_level,
+                root_comment_id=root_comment_id,
+                timeout_ms=timeout_ms,
+            )
+            if execution_timeout_seconds is None:
+                result = await capture_coro
+            else:
+                result = await asyncio.wait_for(
+                    capture_coro,
+                    timeout=max(0.001, float(execution_timeout_seconds)),
+                )
+            slot.completed_captures += 1
+            if self.page_recycle_after and slot.completed_captures >= self.page_recycle_after:
+                await self._close_slot(slot, close_context=False)
+                slot.completed_captures = 0
+                logger.info("评论截图页面定期回收: worker=%s", slot.worker_id)
+            return result
+        except asyncio.TimeoutError:
+            logger.warning(
+                "评论截图执行超时: event_id=%s worker=%s stage=%s timeout=%.2fs elapsed=%.2fs",
+                event_id or "-",
+                slot.worker_id,
+                trace.get("stage", "unknown"),
+                float(execution_timeout_seconds or 0),
+                time.perf_counter() - trace["started"],
+            )
+            raise TimeoutError(f"截图执行超过 {float(execution_timeout_seconds or 0):.1f}s") from None
+        except Exception:
+            await self._close_slot(slot, close_context=False)
+            raise
+        finally:
+            self._available.put_nowait(slot)
+
+    async def render_fallback(
+        self,
+        commenter_name: str,
+        comment_text: str,
+        commented_at: str,
+        output_path: str | Path,
+        avatar_url: str = "",
+        event_id: str = "",
+        avatar_timeout_ms: int = 1500,
+    ) -> Path:
+        """Render a small API-only image without waiting for a page worker."""
+
+        async with self._fallback_lock:
+            await self._ensure_browser()
+            output = Path(output_path)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            context: Any | None = None
+            page: Any | None = None
+            started = time.perf_counter()
+            try:
+                context = await self._browser.new_context(
+                    viewport={"width": FALLBACK_VIEWPORT_WIDTH, "height": FALLBACK_MIN_HEIGHT},
+                    device_scale_factor=1,
+                    locale="zh-CN",
+                    extra_http_headers={"Referer": "https://www.bilibili.com/"},
+                )
+                page = await context.new_page()
+                await page.set_content(
+                    build_comment_fallback_html(
+                        commenter_name=commenter_name,
+                        comment_text=comment_text,
+                        commented_at=commented_at,
+                        avatar_url=avatar_url,
+                    ),
+                    wait_until="domcontentloaded",
+                )
+                if normalize_avatar_url(avatar_url):
+                    with suppress(Exception):
+                        await page.wait_for_function(
+                            """() => {
+                                const image = document.querySelector('.avatar img');
+                                return !image || image.complete;
+                            }""",
+                            timeout=max(1, int(avatar_timeout_ms)),
+                        )
+                await page.locator(".comment").screenshot(path=str(output), animations="disabled")
+                logger.warning(
+                    "评论截图已降级为 API 提示图: event_id=%s path=%s elapsed=%.2fs",
+                    event_id or "-",
+                    output,
+                    time.perf_counter() - started,
+                )
+                return output
+            finally:
+                if page is not None:
+                    with suppress(Exception):
+                        await page.close()
+                if context is not None:
+                    with suppress(Exception):
+                        await context.close()
+
+    async def _capture_with_slot(
+        self,
+        slot: _ScreenshotWorkerSlot,
+        trace: dict[str, Any],
+        dynamic_url: str,
+        comment_text: str,
+        output_path: str | Path,
+        credential_file: str | Path,
+        comment_id: str,
+        comment_level: str,
+        root_comment_id: str,
+        timeout_ms: int,
+    ) -> Path:
+        try:
+            await self._prepare_slot(slot)
+            trace["stage"] = "credentials"
+            credential_key = credential_cache_key(credential_file)
+            if slot.credential_key != credential_key:
+                await slot.context.clear_cookies()
+                await slot.context.add_cookies(load_cookies(credential_file))
+                slot.credential_key = credential_key
+            return await capture_comment_screenshot_on_page(
+                page=slot.page,
+                dynamic_url=dynamic_url,
+                comment_text=comment_text,
+                output_path=output_path,
+                comment_id=comment_id,
+                comment_level=comment_level,
+                root_comment_id=root_comment_id,
+                timeout_ms=timeout_ms,
+                trace=trace,
+            )
+        except asyncio.CancelledError:
+            logger.warning(
+                "评论截图任务被取消: event_id=%s worker=%s stage=%s elapsed=%.2fs",
+                trace.get("event_id") or "-",
+                slot.worker_id,
+                trace.get("stage", "unknown"),
+                time.perf_counter() - trace["started"],
+            )
+            await self._close_slot(slot, close_context=False)
+            raise
+
+    async def _ensure_browser(self) -> None:
+        if self._closed:
+            raise RuntimeError("评论截图浏览器池已关闭")
+        if self._browser_connected():
+            return
+
+        async with self._start_lock:
+            if self._closed:
+                raise RuntimeError("评论截图浏览器池已关闭")
+            if self._browser_connected():
+                return
+
+            await self._close_disconnected_runtime()
+            from playwright.async_api import async_playwright
+
+            started = time.perf_counter()
+            self._playwright = await async_playwright().start()
+            try:
+                self._browser = await self._playwright.chromium.launch(headless=True)
+            except Exception:
+                with suppress(Exception):
+                    await self._playwright.stop()
+                self._playwright = None
+                raise
+            self._browser_generation += 1
+            logger.info(
+                "常驻 Chromium 已启动: generation=%s elapsed=%.2fs",
+                self._browser_generation,
+                time.perf_counter() - started,
+            )
+
+    def _browser_connected(self) -> bool:
+        if self._browser is None:
+            return False
+        try:
+            return bool(self._browser.is_connected())
+        except Exception:
+            return False
+
+    async def _close_disconnected_runtime(self) -> None:
+        for slot in self._slots:
+            await self._close_slot(slot, close_context=True)
+        if self._browser is not None:
+            with suppress(Exception):
+                await self._browser.close()
+            self._browser = None
+        if self._playwright is not None:
+            with suppress(Exception):
+                await self._playwright.stop()
+            self._playwright = None
+
+    async def _prepare_slot(self, slot: _ScreenshotWorkerSlot) -> None:
+        await self._ensure_browser()
+        if (
+            slot.browser_generation == self._browser_generation
+            and slot.context is not None
+            and slot.page is not None
+            and not slot.page.is_closed()
+        ):
+            return
+
+        same_context = slot.browser_generation == self._browser_generation and slot.context is not None
+        await self._close_slot(slot, close_context=not same_context)
+        if slot.context is None:
+            slot.context = await self._browser.new_context(
+                viewport={"width": self.viewport_width, "height": self.viewport_height},
+                device_scale_factor=self.device_scale_factor,
+                locale="zh-CN",
+            )
+            if self.block_media:
+                await slot.context.route("**/*", self._route_request)
+        slot.page = await slot.context.new_page()
+        slot.browser_generation = self._browser_generation
+        if not same_context:
+            slot.completed_captures = 0
+            slot.credential_key = ""
+        logger.debug("评论截图 worker 页面就绪: worker=%s generation=%s", slot.worker_id, self._browser_generation)
+
+    async def _close_slot(self, slot: _ScreenshotWorkerSlot, close_context: bool) -> None:
+        page = slot.page
+        slot.page = None
+        if page is not None:
+            with suppress(Exception):
+                await page.close()
+        if close_context:
+            context = slot.context
+            slot.context = None
+            slot.browser_generation = -1
+            slot.credential_key = ""
+            if context is not None:
+                if self.block_media:
+                    with suppress(Exception):
+                        await context.unroute_all(behavior="ignoreErrors")
+                with suppress(Exception):
+                    await context.close()
+
+    @staticmethod
+    async def _route_request(route: Any) -> None:
+        try:
+            if route.request.resource_type == "media":
+                await route.abort()
+                return
+            await route.continue_()
+        except Exception:
+            logger.debug("截图页面请求在关闭期间结束", exc_info=True)
+
+
+def build_comment_fallback_html(
+    commenter_name: str,
+    comment_text: str,
+    commented_at: str,
+    avatar_url: str = "",
+) -> str:
+    name = normalize_text(commenter_name) or "用户"
+    text = normalize_text(comment_text) or "(评论内容为空)"
+    timestamp = normalize_text(commented_at) or "时间未知"
+    initial = next((char for char in name if not char.isspace()), "用")
+    safe_avatar_url = normalize_avatar_url(avatar_url)
+    avatar_image = ""
+    if safe_avatar_url:
+        avatar_image = (
+            f'<img src="{html.escape(safe_avatar_url, quote=True)}" alt="" '
+            'referrerpolicy="no-referrer" onerror="this.remove()">'
+        )
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    * {{ box-sizing: border-box; letter-spacing: 0; }}
+    html, body {{
+      margin: 0;
+      width: {FALLBACK_VIEWPORT_WIDTH}px;
+      min-height: {FALLBACK_MIN_HEIGHT}px;
+      background: #fff;
+      color: #18191c;
+      font-family: {SCREENSHOT_FONT_FAMILY};
+    }}
+    .comment {{
+      position: relative;
+      width: {FALLBACK_VIEWPORT_WIDTH}px;
+      min-height: {FALLBACK_MIN_HEIGHT}px;
+      padding: 76px 80px 40px 176px;
+      background: #fff;
+    }}
+    .avatar {{
+      position: absolute;
+      top: 52px;
+      left: 50px;
+      display: grid;
+      place-items: center;
+      width: 88px;
+      height: 88px;
+      overflow: hidden;
+      border-radius: 50%;
+      color: #fff;
+      background: #fb7299;
+      font-size: 34px;
+    }}
+    .avatar img {{
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      background: #fff;
+    }}
+    .name {{
+      max-width: 650px;
+      overflow: hidden;
+      color: #fb7299;
+      font-size: 25px;
+      line-height: 1.4;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }}
+    .fallback {{
+      position: absolute;
+      top: 61px;
+      right: 62px;
+      padding: 6px 12px;
+      border-radius: 7px;
+      color: #9499a0;
+      background: #f6f7f8;
+      font-size: 15px;
+    }}
+    .text {{
+      margin-top: 24px;
+      font-size: 27px;
+      line-height: 1.55;
+      word-break: break-word;
+    }}
+    .time {{
+      margin-top: 22px;
+      color: #9499a0;
+      font-size: 19px;
+    }}
+  </style>
+</head>
+<body>
+  <main class="comment">
+    <div class="avatar"><span>{html.escape(initial)}</span>{avatar_image}</div>
+    <div class="name">{html.escape(name)}</div>
+    <div class="fallback">截图超时 · API 数据</div>
+    <div class="text">{html.escape(text)}</div>
+    <div class="time">{html.escape(timestamp)}</div>
+  </main>
+</body>
+</html>"""
+
+
+def normalize_avatar_url(value: str) -> str:
+    url = str(value or "").strip()
+    if url.startswith("//"):
+        url = f"https:{url}"
+    elif url.startswith("http://"):
+        url = f"https://{url[7:]}"
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return ""
+    return url
 
 
 def first_credential_file(credentials_dir: str | Path) -> Path:
@@ -46,6 +529,12 @@ def load_cookies(credential_file: str | Path) -> list[dict[str, str]]:
     return result
 
 
+def credential_cache_key(credential_file: str | Path) -> str:
+    path = Path(credential_file).resolve()
+    stat = path.stat()
+    return f"{path}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
 async def capture_comment_screenshot(
     dynamic_url: str,
     comment_text: str,
@@ -53,47 +542,117 @@ async def capture_comment_screenshot(
     credential_file: str | Path,
     comment_id: str = "",
     comment_level: str = "",
+    root_comment_id: str = "",
     viewport_width: int = 1000,
     viewport_height: int = 1400,
     device_scale_factor: int = 2,
     timeout_ms: int = 20000,
 ) -> Path:
-    """Capture the matched Bilibili comment container, not just the text node."""
+    """One-shot CLI-compatible capture; the monitor uses the persistent pool."""
 
-    from playwright.async_api import async_playwright
+    pool = CommentScreenshotBrowserPool(
+        workers=1,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        device_scale_factor=device_scale_factor,
+    )
+    try:
+        await pool.start()
+        return await pool.capture(
+            dynamic_url=dynamic_url,
+            comment_text=comment_text,
+            output_path=output_path,
+            credential_file=credential_file,
+            comment_id=comment_id,
+            comment_level=comment_level,
+            root_comment_id=root_comment_id,
+            timeout_ms=timeout_ms,
+            execution_timeout_seconds=max(timeout_ms / 1000 + 25, 30),
+        )
+    finally:
+        await pool.close()
+
+
+async def capture_comment_screenshot_on_page(
+    page: Any,
+    dynamic_url: str,
+    comment_text: str,
+    output_path: str | Path,
+    comment_id: str = "",
+    comment_level: str = "",
+    root_comment_id: str = "",
+    timeout_ms: int = 20000,
+    trace: dict[str, Any] | None = None,
+) -> Path:
+    """Capture one comment using a warm, worker-owned Playwright page."""
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     text_probe = comment_text_probe(comment_text)
+    trace = trace if trace is not None else {}
+    trace.setdefault("started", time.perf_counter())
+    timings: dict[str, float] = {}
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        try:
-            context = await browser.new_context(
-                viewport={"width": viewport_width, "height": viewport_height},
-                device_scale_factor=device_scale_factor,
-                locale="zh-CN",
-            )
-            await context.add_cookies(load_cookies(credential_file))
-            page = await context.new_page()
+    try:
+        stage_started = time.perf_counter()
+        trace["stage"] = "navigation"
+        await page.goto(comment_url(dynamic_url), wait_until="commit", timeout=timeout_ms)
+        await page.locator("body").wait_for(state="attached", timeout=min(timeout_ms, 5000))
+        timings["navigation"] = time.perf_counter() - stage_started
 
-            await page.goto(comment_url(dynamic_url), wait_until="domcontentloaded", timeout=timeout_ms)
-            await apply_screenshot_styles(page)
-            await prepare_comment_view(page)
+        stage_started = time.perf_counter()
+        trace["stage"] = "prepare"
+        await apply_screenshot_styles(page)
+        await prepare_comment_view(page)
+        timings["prepare"] = time.perf_counter() - stage_started
 
-            element = await find_comment_element(page, text_probe, comment_id, comment_level=comment_level)
-            if element:
-                await screenshot_comment_container(page, element, output)
-                logger.info("评论截图成功: %s", output)
-            else:
-                if text_probe or comment_id:
-                    raise RuntimeError(f"未定位到目标评论: comment_id={comment_id or '-'} text={text_probe or '-'}")
-                await page.screenshot(path=str(output), full_page=False)
-                logger.warning("未定位到评论文本，已保存页面兜底截图: %s", output)
-        finally:
-            await browser.close()
+        stage_started = time.perf_counter()
+        trace["stage"] = "locate"
+        element = await find_comment_element(
+            page,
+            text_probe,
+            comment_id,
+            comment_level=comment_level,
+            root_comment_id=root_comment_id,
+        )
+        timings["locate"] = time.perf_counter() - stage_started
+        if not element:
+            if text_probe or comment_id:
+                raise RuntimeError(f"未定位到目标评论: comment_id={comment_id or '-'} text={text_probe or '-'}")
+            await page.screenshot(path=str(output), full_page=False)
+            logger.warning("未定位到评论文本，已保存页面兜底截图: %s", output)
+            return output
 
-    return output
+        stage_started = time.perf_counter()
+        trace["stage"] = "screenshot"
+        await screenshot_comment_container(page, element, output)
+        timings["screenshot"] = time.perf_counter() - stage_started
+        trace["stage"] = "done"
+        logger.info(
+            "评论截图成功: %s | event_id=%s worker=%s queue_wait=%.3fs navigation=%.2fs prepare=%.2fs locate=%.2fs screenshot=%.2fs total=%.2fs",
+            output,
+            trace.get("event_id") or "-",
+            trace.get("worker_id") or "-",
+            float(trace.get("queue_wait") or 0),
+            timings.get("navigation", 0),
+            timings.get("prepare", 0),
+            timings.get("locate", 0),
+            timings.get("screenshot", 0),
+            time.perf_counter() - trace["started"],
+        )
+        return output
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "评论截图阶段失败: event_id=%s worker=%s stage=%s elapsed=%.2fs error=%s",
+            trace.get("event_id") or "-",
+            trace.get("worker_id") or "-",
+            trace.get("stage") or "unknown",
+            time.perf_counter() - trace["started"],
+            exc,
+        )
+        raise
 
 
 async def prepare_comment_view(page: Any) -> None:
@@ -123,39 +682,55 @@ async def prepare_comment_view(page: Any) -> None:
         await page.wait_for_timeout(800)
 
 
-async def find_comment_element(page: Any, text_probe: str, comment_id: str = "", comment_level: str = "") -> Any | None:
-    selectors = [
+async def find_comment_element(
+    page: Any,
+    text_probe: str,
+    comment_id: str = "",
+    comment_level: str = "",
+    root_comment_id: str = "",
+) -> Any | None:
+    element = await find_loaded_comment_host(
+        page,
+        text_probe,
+        comment_id,
+        prefer_reply=comment_level == "sub",
+    )
+    if element and await usable_element(element):
+        await center_element(page, element)
+        return element
+
+    if text_probe or comment_id:
+        for attempt in range(8):
+            clicked = 0
+            if comment_level == "sub":
+                root_host = None
+                if root_comment_id:
+                    root_host = await find_loaded_comment_host(page, "", root_comment_id, prefer_thread=True)
+                clicked = await expand_loaded_comment_replies(page, root_host)
+                if clicked:
+                    await page.wait_for_timeout(600)
+
+            element = await find_loaded_comment_host(
+                page,
+                text_probe,
+                comment_id,
+                prefer_reply=comment_level == "sub",
+            )
+            if element and await usable_element(element):
+                await center_element(page, element)
+                return element
+
+            await page.mouse.wheel(0, 700 if attempt < 6 else -350)
+            await page.wait_for_timeout(550)
+        return None
+
+    for selector in [
         "bili-comment-renderer#comment",
         "bili-comment-reply-renderer",
         "bili-comment-thread-renderer",
-    ]
-
-    if comment_level == "sub" and (text_probe or comment_id):
-        element = await find_comment_element_after_expansion(page, text_probe, comment_id, selectors, comment_level=comment_level)
-        if element:
-            return element
-
-    if comment_id:
-        for selector in selectors:
-            element = await find_css_container_by_comment_id(page, selector, comment_id)
-            if element:
-                return element
-
-    if text_probe:
-        for selector in selectors:
-            element = await find_css_container_by_text(page, selector, text_probe)
-            if element:
-                return element
-
-    if text_probe or comment_id:
-        element = await find_comment_element_after_expansion(page, text_probe, comment_id, selectors, comment_level=comment_level)
-        if element:
-            return element
-
-    if text_probe or comment_id:
-        return None
-
-    for selector in selectors + [".comment-wrap", ".bili-comment-container"]:
+        ".comment-wrap",
+        ".bili-comment-container",
+    ]:
         try:
             locator = page.locator(selector).first
             await center_locator(locator, timeout=1500)
@@ -167,222 +742,156 @@ async def find_comment_element(page: Any, text_probe: str, comment_id: str = "",
     return None
 
 
-async def find_comment_element_after_expansion(
+async def find_loaded_comment_host(
     page: Any,
     text_probe: str,
-    comment_id: str,
-    selectors: list[str],
-    comment_level: str = "",
+    comment_id: str = "",
+    prefer_thread: bool = False,
+    prefer_reply: bool = False,
 ) -> Any | None:
-    for attempt in range(10):
-        if attempt == 0 and comment_level == "sub":
-            clicked = await expand_comment_replies(page, text_probe)
-            if clicked:
-                await page.wait_for_timeout(700)
-
-        if text_probe:
-            search_rounds = 2 if comment_level == "sub" else 4
-            element = await find_visible_comment_host_by_text(page, text_probe, max_rounds=search_rounds)
-            if element:
-                return element
-
-        if comment_id and (comment_level != "sub" or not text_probe):
-            for selector in selectors:
-                element = await find_css_container_by_comment_id(page, selector, comment_id)
-                if element:
-                    return element
-
-        clicked = await expand_comment_replies(page, text_probe)
-        if clicked:
-            await page.wait_for_timeout(900)
-        else:
-            scroll_delta = 600 if attempt < 6 or comment_level == "sub" else -350
-            await page.mouse.wheel(0, scroll_delta)
-            await page.wait_for_timeout(700)
-    return None
-
-
-async def find_visible_comment_host_by_text(page: Any, text_probe: str, max_rounds: int = 4) -> Any | None:
-    if not text_probe:
-        return None
-
-    locator = page.get_by_text(text_probe, exact=False)
-    for _ in range(max(1, max_rounds)):
-        try:
-            count = min(await locator.count(), 20)
-        except Exception:
-            count = 0
-
-        for index in range(count):
-            try:
-                candidate = locator.nth(index)
-                handle = await candidate.element_handle(timeout=900)
-                host = await nearest_comment_host(handle)
-                if host and await usable_element(host):
-                    await center_element(page, host)
-                    return host
-            except Exception:
-                continue
-
-        await page.mouse.wheel(0, 500)
-        await page.wait_for_timeout(700)
-    return None
-
-
-async def nearest_comment_host(element: Any | None) -> Any | None:
-    if not element:
-        return None
     try:
-        host_handle = await element.evaluate_handle(
-            """
-            (node) => {
-              const composedParent = (element) => {
-                if (!element) return null;
-                if (element.parentElement) return element.parentElement;
-                const root = element.getRootNode && element.getRootNode();
-                return root && root.host ? root.host : null;
+        handle = await page.evaluate_handle(
+            r"""
+            ({ textProbe, commentId, preferThread, preferReply }) => {
+              const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
+              const targetText = normalize(textProbe);
+              const targetId = String(commentId || '');
+              const tags = preferThread
+                ? ['bili-comment-thread-renderer', 'bili-comment-renderer', 'bili-comment-reply-renderer']
+                : preferReply
+                  ? ['bili-comment-reply-renderer', 'bili-comment-renderer', 'bili-comment-thread-renderer']
+                  : ['bili-comment-renderer', 'bili-comment-thread-renderer', 'bili-comment-reply-renderer'];
+              const hosts = new Map(tags.map(tag => [tag, []]));
+              const seen = new Set();
+
+              const walk = node => {
+                if (!node || seen.has(node)) return;
+                seen.add(node);
+                if (node.nodeType === Node.ELEMENT_NODE) {
+                  const tag = String(node.tagName || '').toLowerCase();
+                  if (hosts.has(tag)) hosts.get(tag).push(node);
+                  if (node.shadowRoot) walk(node.shadowRoot);
+                }
+                for (const child of node.childNodes || []) walk(child);
               };
 
-              let current = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-              while (current) {
-                const tag = String(current.tagName || '').toLowerCase();
-                if (
-                  tag === 'bili-comment-reply-renderer' ||
-                  tag === 'bili-comment-renderer' ||
-                  tag === 'bili-comment-thread-renderer'
-                ) {
-                  return current;
+              const deepValues = host => {
+                const values = [];
+                const stack = [host];
+                const localSeen = new Set();
+                while (stack.length) {
+                  const node = stack.pop();
+                  if (!node || localSeen.has(node)) continue;
+                  localSeen.add(node);
+                  if (node.nodeType === Node.TEXT_NODE) {
+                    values.push(node.textContent || '');
+                    continue;
+                  }
+                  if (node.nodeType === Node.ELEMENT_NODE) {
+                    values.push(node.id || '');
+                    for (const attr of node.attributes || []) values.push(attr.value || '');
+                    for (const value of Object.values(node.dataset || {})) values.push(value || '');
+                    for (const key of ['rpid', 'oid', 'id']) {
+                      try { values.push(node[key] || ''); } catch (_) {}
+                    }
+                    if (node.shadowRoot) stack.push(node.shadowRoot);
+                  }
+                  for (const child of node.childNodes || []) stack.push(child);
                 }
-                current = composedParent(current);
+                return values;
+              };
+
+              const visible = element => {
+                const rect = element.getBoundingClientRect();
+                return rect.width >= 220 && rect.height >= 40;
+              };
+
+              walk(document);
+              for (const tag of tags) {
+                for (const host of hosts.get(tag)) {
+                  if (!visible(host)) continue;
+                  const values = deepValues(host);
+                  if (targetId && values.some(value => String(value).includes(targetId))) return host;
+                  if (targetText && normalize(values.join(' ')).includes(targetText)) return host;
+                }
               }
               return null;
             }
-            """
+            """,
+            {
+                "textProbe": text_probe,
+                "commentId": comment_id,
+                "preferThread": prefer_thread,
+                "preferReply": prefer_reply,
+            },
         )
-        return host_handle.as_element()
+        return handle.as_element()
     except Exception:
-        logger.debug("查找评论宿主容器失败", exc_info=True)
+        logger.debug("页面内查找评论宿主失败", exc_info=True)
         return None
 
 
-async def expand_comment_replies(page: Any, text_probe: str = "") -> int:
-    patterns = [
-        re.compile(r"共\s*\d+\s*条回复"),
-        re.compile(r"展开.*回复"),
-        re.compile(r"更多回复"),
-        re.compile(r"点击查看"),
-    ]
-    clicked = 0
-    for pattern in patterns:
-        locator = page.get_by_text(pattern, exact=False)
-        try:
-            count = min(await locator.count(), 12)
-        except Exception:
-            count = 0
+async def expand_loaded_comment_replies(page: Any, root_host: Any | None = None) -> int:
+    try:
+        return int(
+            await page.evaluate(
+                r"""
+                ({ root, limit }) => {
+                  const patterns = [/共\s*\d+\s*条回复/, /展开.*回复/, /更多回复/, /点击查看/];
+                  const seen = new Set();
+                  const candidates = [];
+                  const scope = root || document;
 
-        for index in range(count):
-            try:
-                candidate = locator.nth(index)
-                label = normalize_text(await candidate.inner_text(timeout=500))
-                if text_probe and text_probe in label:
-                    continue
-                box = await candidate.bounding_box(timeout=500)
-                if not box or box.get("width", 0) < 5 or box.get("height", 0) < 5:
-                    continue
-                await candidate.click(timeout=900)
-                clicked += 1
-                await page.wait_for_timeout(500)
-            except Exception:
-                continue
-    return clicked
-
-
-async def find_css_container_by_text(page: Any, selector: str, text_probe: str) -> Any | None:
-    locator = page.locator(selector).filter(has_text=text_probe).first
-    for _ in range(8):
-        try:
-            await center_locator(locator, timeout=1200)
-            handle = await locator.element_handle(timeout=1200)
-            if await usable_element(handle):
-                return handle
-        except Exception:
-            await page.mouse.wheel(0, 800)
-            await page.wait_for_timeout(700)
-    return None
-
-
-async def find_css_container_by_comment_id(page: Any, selector: str, comment_id: str) -> Any | None:
-    if not comment_id:
-        return None
-    locator = page.locator(selector)
-    for _ in range(8):
-        try:
-            count = await locator.count()
-        except Exception:
-            count = 0
-
-        for index in range(count):
-            try:
-                candidate = locator.nth(index)
-                handle = await candidate.element_handle(timeout=1200)
-                if not await usable_element(handle):
-                    continue
-                matched = await handle.evaluate(
-                    """
-                    (host, commentId) => {
-                      const stack = [host];
-                      const seen = new Set();
-                      const includesId = value => String(value || '').includes(commentId);
-
-                      while (stack.length) {
-                        const node = stack.pop();
-                        if (!node || seen.has(node)) continue;
-                        seen.add(node);
-
-                        if (node.nodeType === Node.TEXT_NODE) {
-                          if (includesId(node.textContent)) return true;
-                          continue;
-                        }
-
-                        if (node.nodeType !== Node.ELEMENT_NODE && !(node instanceof ShadowRoot)) {
-                          continue;
-                        }
-
-                        if (node.nodeType === Node.ELEMENT_NODE) {
-                          const element = node;
-                          if (includesId(element.id)) return true;
-                          for (const attr of element.attributes || []) {
-                            if (includesId(attr.name) || includesId(attr.value)) return true;
-                          }
-                          for (const value of Object.values(element.dataset || {})) {
-                            if (includesId(value)) return true;
-                          }
-                          for (const key of ['rpid', 'oid', 'id']) {
-                            try {
-                              if (includesId(element[key])) return true;
-                            } catch (_) {}
-                          }
-                          if (element.shadowRoot) stack.push(element.shadowRoot);
-                        }
-
-                        for (const child of node.childNodes || []) {
-                          stack.push(child);
-                        }
-                      }
-                      return false;
+                  const walk = node => {
+                    if (!node || seen.has(node)) return;
+                    seen.add(node);
+                    if (node.nodeType === Node.ELEMENT_NODE) {
+                      const text = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+                      if (text && patterns.some(pattern => pattern.test(text))) candidates.push(node);
+                      if (node.shadowRoot) walk(node.shadowRoot);
                     }
-                    """,
-                    str(comment_id),
-                )
-                if matched:
-                    await center_locator(candidate, timeout=1200)
-                    return handle
-            except Exception:
-                continue
+                    for (const child of node.childNodes || []) walk(child);
+                  };
 
-        await page.mouse.wheel(0, 800)
-        await page.wait_for_timeout(700)
-    return None
+                  const clickable = element => {
+                    let current = element;
+                    while (current && current !== scope) {
+                      const tag = String(current.tagName || '').toLowerCase();
+                      const role = current.getAttribute && current.getAttribute('role');
+                      if (tag === 'button' || tag === 'a' || role === 'button' || current.onclick) return current;
+                      const parent = current.parentElement;
+                      if (parent) {
+                        current = parent;
+                        continue;
+                      }
+                      const rootNode = current.getRootNode && current.getRootNode();
+                      current = rootNode && rootNode.host ? rootNode.host : null;
+                    }
+                    return element;
+                  };
+
+                  walk(scope);
+                  let clicked = 0;
+                  const clickedNodes = new Set();
+                  for (const candidate of candidates) {
+                    const target = clickable(candidate);
+                    if (!target || clickedNodes.has(target)) continue;
+                    const rect = target.getBoundingClientRect();
+                    if (rect.width < 5 || rect.height < 5) continue;
+                    clickedNodes.add(target);
+                    target.click();
+                    clicked += 1;
+                    if (clicked >= limit) break;
+                  }
+                  return clicked;
+                }
+                """,
+                {"root": root_host, "limit": 4},
+            )
+        )
+    except Exception:
+        logger.debug("页面内展开评论回复失败", exc_info=True)
+        return 0
 
 
 async def usable_element(element: Any | None) -> bool:
@@ -611,6 +1120,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--comment", default="", help="用于定位评论的文本片段")
     parser.add_argument("--comment-id", default="", help="评论 rpid，用于辅助定位")
     parser.add_argument("--comment-level", default="", help="评论层级: root 或 sub")
+    parser.add_argument("--root-comment-id", default="", help="子评论所属根评论 rpid")
     parser.add_argument("--credential", required=True, help="B站凭据 JSON 文件")
     parser.add_argument("--out", required=True, help="输出图片路径")
     return parser.parse_args()
@@ -625,6 +1135,7 @@ async def async_main() -> None:
         args.credential,
         comment_id=args.comment_id,
         comment_level=args.comment_level,
+        root_comment_id=args.root_comment_id,
     )
 
 

@@ -51,11 +51,15 @@ SCREENSHOT_CREDENTIAL_FILE = ""  # 留空时自动使用 credentials/ 下第一�
 SCREENSHOT_VIEWPORT_WIDTH = 1000
 SCREENSHOT_VIEWPORT_HEIGHT = 1400
 SCREENSHOT_DEVICE_SCALE_FACTOR = 2
+SCREENSHOT_BLOCK_MEDIA = True  # 阻止视频/音频资源，保留评论图片、头像和表情
+SCREENSHOT_PAGE_RECYCLE_AFTER = 50  # 每个 worker 完成若干次截图后重建页面，避免长期页面状态累积
 SCREENSHOT_TIMEOUT_MS = 20000
-SCREENSHOT_RETRY_ATTEMPTS = 3  # 评论没有渲染出来或截图失败时，从头重试的次数
+SCREENSHOT_RETRY_ATTEMPTS = 2  # 评论没有渲染出来或截图失败时，重建当前 worker 页面后重试
 SCREENSHOT_RETRY_DELAY_SECONDS = 5  # 两次截图尝试之间的等待时间
+SCREENSHOT_QUEUE_TIMEOUT_SECONDS = 15  # 单独限制等待截图 worker 的时间
 SCREENSHOT_ATTEMPT_TIMEOUT_SECONDS = 45  # 单次截图尝试超时
-SCREENSHOT_TOTAL_TIMEOUT_SECONDS = 60  # 包含等待截图 worker 和全部重试，超时后立即降级为文字通知
+SCREENSHOT_TOTAL_TIMEOUT_SECONDS = 135  # 覆盖两次完整的排队与执行预算，并保留清理余量
+SCREENSHOT_FALLBACK_TIMEOUT_SECONDS = 8  # 网页截图失败后生成 API 提示图的独立预算
 
 # OneBot (NapCat) 推送配置
 ENABLE_ONEBOT = False  # 是否启用OneBot推送

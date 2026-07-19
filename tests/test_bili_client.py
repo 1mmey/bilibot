@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from bili_client import BiliTopicClient
+from bili_client import BiliTopicClient, _append_target_comment_event
 
 
 class FakeDynamic:
@@ -31,3 +31,27 @@ def test_comment_meta_cache_is_lru_bounded() -> None:
         assert list(client._comment_meta_cache) == ["1", "3"]
 
     asyncio.run(run())
+
+
+def test_comment_event_keeps_avatar_for_screenshot_fallback() -> None:
+    events = []
+    _append_target_comment_event(
+        events=events,
+        seen_comment_ids=set(),
+        reply={
+            "rpid": 123,
+            "ctime": 1784480523,
+            "member": {
+                "mid": "42",
+                "uname": "tester",
+                "avatar": "https://i0.hdslb.com/avatar.png",
+            },
+            "content": {"message": "hello"},
+        },
+        target_uids_str={"42"},
+        comment_level="root",
+    )
+
+    assert len(events) == 1
+    assert events[0]["avatar_url"] == "https://i0.hdslb.com/avatar.png"
+    assert events[0]["raw"]["avatar_url"] == "https://i0.hdslb.com/avatar.png"

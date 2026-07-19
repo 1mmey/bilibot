@@ -416,10 +416,13 @@ def _append_target_comment_event(
     ctime = reply.get("ctime")
     root = _reply_root(reply) or root_rpid
     parent = _reply_parent(reply)
+    member = reply.get("member") or {}
+    avatar_url = member.get("avatar") or ""
     events.append(
         {
             "target_uid": int(mid),
-            "target_name": reply.get("member", {}).get("uname") or "",
+            "target_name": member.get("uname") or "",
+            "avatar_url": avatar_url,
             "event_type": "comment",
             "comment_level": comment_level,
             "comment_id": comment_id,
@@ -433,6 +436,7 @@ def _append_target_comment_event(
                 "parent": parent,
                 "ctime": ctime,
                 "comment_level": comment_level,
+                "avatar_url": avatar_url,
                 "emote": (reply.get("content") or {}).get("emote") or {},
                 "pictures": (reply.get("content") or {}).get("pictures") or [],
             },

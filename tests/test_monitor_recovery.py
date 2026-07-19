@@ -133,24 +133,106 @@ def test_onebot_disabled_archives_event_without_outbox_or_screenshot() -> None:
     assert monitor.total_found == 1
 
 
-def test_screenshot_total_budget_includes_worker_wait() -> None:
+def test_screenshot_total_budget_remains_final_safety_limit() -> None:
     module = load_monitor_module()
 
     async def run() -> None:
         monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
-        monitor.screenshot_semaphore = asyncio.Semaphore(1)
         monitor.screenshot_total_timeout_seconds = 0.01
-        await monitor.screenshot_semaphore.acquire()
+        reasons = []
 
-        async def unused_capture(event):
+        async def slow_capture(event):
+            await asyncio.sleep(60)
             return Path("unused.png")
 
-        monitor._maybe_capture_comment_screenshot = unused_capture
+        async def render_fallback(event, reason):
+            reasons.append(reason)
+            return Path("fallback.png")
 
-        try:
-            assert await monitor._capture_comment_screenshot_with_timeout({"event_id": "queued"}) is None
-        finally:
-            monitor.screenshot_semaphore.release()
+        monitor._maybe_capture_comment_screenshot = slow_capture
+        monitor._render_comment_screenshot_fallback = render_fallback
+
+        assert await monitor._capture_comment_screenshot_with_timeout({"event_id": "slow"}) == Path("fallback.png")
+        assert reasons == ["total_timeout"]
+
+    asyncio.run(run())
+
+
+def test_monitor_passes_comment_api_data_to_fallback_renderer(tmp_path) -> None:
+    module = load_monitor_module()
+
+    async def run() -> None:
+        monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
+        monitor.screenshot_fallback_timeout_seconds = 1
+        monitor._comment_screenshot_output_path = lambda event: tmp_path / "fallback.png"
+        calls = []
+
+        class FakePool:
+            async def render_fallback(self, **kwargs):
+                calls.append(kwargs)
+                return kwargs["output_path"]
+
+        monitor.screenshot_pool = FakePool()
+        event = {
+            "event_id": "fallback-event",
+            "target_name": "星瞳_Official",
+            "comment_text": "hello",
+            "commented_at": "2026-07-20 01:02:03",
+            "avatar_url": "https://i0.hdslb.com/avatar.png",
+        }
+
+        assert await monitor._render_comment_screenshot_fallback(event, "capture_failed") == tmp_path / "fallback.png"
+        assert calls == [
+            {
+                "commenter_name": "星瞳_Official",
+                "comment_text": "hello",
+                "commented_at": "2026-07-20 01:02:03",
+                "avatar_url": "https://i0.hdslb.com/avatar.png",
+                "output_path": tmp_path / "fallback.png",
+                "event_id": "fallback-event",
+            }
+        ]
+
+    asyncio.run(run())
+
+
+def test_monitor_passes_separate_queue_and_execution_timeouts(tmp_path, monkeypatch) -> None:
+    module = load_monitor_module()
+
+    async def run() -> None:
+        monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
+        monitor.comment_screenshot_enabled = True
+        monitor.screenshot_retry_attempts = 1
+        monitor.screenshot_retry_delay_seconds = 0
+        monitor.screenshot_queue_timeout_seconds = 7
+        monitor.screenshot_attempt_timeout_seconds = 23
+        monitor._comment_screenshot_output_path = lambda event: tmp_path / "result.png"
+        calls = []
+
+        class FakePool:
+            async def capture(self, **kwargs):
+                calls.append(kwargs)
+                return tmp_path / "result.png"
+
+        monitor.screenshot_pool = FakePool()
+        fake_credential = tmp_path / "credential.json"
+        fake_credential.write_text('{"cookies":{"SESSDATA":"test"}}', encoding="utf-8")
+        monkeypatch.setattr(module, "first_credential_file", lambda path: fake_credential)
+        monkeypatch.setattr(module.config, "CREDENTIALS_DIR", tmp_path, raising=False)
+        monkeypatch.setattr(module.config, "SCREENSHOT_TIMEOUT_MS", 20000, raising=False)
+
+        event = {
+            "event_id": "event-timeouts",
+            "event_type": "comment",
+            "dynamic_url": "https://t.bilibili.com/1",
+            "content": "hello",
+            "raw": {"rpid": "2"},
+            "comment_level": "root",
+        }
+        assert await monitor._maybe_capture_comment_screenshot(event) == tmp_path / "result.png"
+        assert calls[0]["queue_timeout_seconds"] == 7
+        assert calls[0]["execution_timeout_seconds"] == 23
+        assert calls[0]["root_comment_id"] == ""
 
     asyncio.run(run())
 

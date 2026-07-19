@@ -18,7 +18,7 @@ from activity_archive import ActivityArchive, event_table_for
 from bili_client import BiliTopicClient
 from credential_manager import CredentialManager
 from notifier import OneBotNotifier
-from screenshot_dynamic import capture_comment_screenshot, first_credential_file, screenshot_path_for_event
+from screenshot_dynamic import CommentScreenshotBrowserPool, first_credential_file, screenshot_path_for_event
 from time_utils import format_china_datetime, format_china_timestamp, now_china_time
 
 
@@ -103,18 +103,34 @@ class TopicUserMonitor:
             timeout=self.onebot_timeout_seconds,
         )
         self.comment_screenshot_enabled = bool(getattr(config, "ENABLE_COMMENT_SCREENSHOT", True))
-        self.screenshot_retry_attempts = max(1, int(getattr(config, "SCREENSHOT_RETRY_ATTEMPTS", 3)))
+        self.screenshot_workers = max(1, int(getattr(config, "SCREENSHOT_WORKERS", 2)))
+        self.screenshot_retry_attempts = max(1, int(getattr(config, "SCREENSHOT_RETRY_ATTEMPTS", 2)))
         self.screenshot_retry_delay_seconds = max(0.0, float(getattr(config, "SCREENSHOT_RETRY_DELAY_SECONDS", 5)))
+        self.screenshot_queue_timeout_seconds = max(
+            0.1,
+            float(getattr(config, "SCREENSHOT_QUEUE_TIMEOUT_SECONDS", 15)),
+        )
         self.screenshot_attempt_timeout_seconds = max(
             1.0,
             float(getattr(config, "SCREENSHOT_ATTEMPT_TIMEOUT_SECONDS", 45)),
         )
         self.screenshot_total_timeout_seconds = max(
             1.0,
-            float(getattr(config, "SCREENSHOT_TOTAL_TIMEOUT_SECONDS", 60)),
+            float(getattr(config, "SCREENSHOT_TOTAL_TIMEOUT_SECONDS", 135)),
+        )
+        self.screenshot_fallback_timeout_seconds = max(
+            1.0,
+            float(getattr(config, "SCREENSHOT_FALLBACK_TIMEOUT_SECONDS", 8)),
         )
         self.notification_retry_limit = int(getattr(config, "NOTIFICATION_RETRY_LIMIT_PER_ROUND", 5))
-        self.screenshot_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "SCREENSHOT_WORKERS", 2))))
+        self.screenshot_pool = CommentScreenshotBrowserPool(
+            workers=self.screenshot_workers,
+            viewport_width=int(getattr(config, "SCREENSHOT_VIEWPORT_WIDTH", 1000)),
+            viewport_height=int(getattr(config, "SCREENSHOT_VIEWPORT_HEIGHT", 1400)),
+            device_scale_factor=int(getattr(config, "SCREENSHOT_DEVICE_SCALE_FACTOR", 2)),
+            block_media=bool(getattr(config, "SCREENSHOT_BLOCK_MEDIA", True)),
+            page_recycle_after=int(getattr(config, "SCREENSHOT_PAGE_RECYCLE_AFTER", 50)),
+        )
         self.notification_semaphore = asyncio.Semaphore(max(1, int(getattr(config, "NOTIFICATION_WORKERS", 3))))
         self.notification_tasks: set[asyncio.Task[None]] = set()
         self.active_notification_outbox_ids: set[int] = set()
@@ -130,6 +146,11 @@ class TopicUserMonitor:
 
     async def run_forever(self) -> None:
         self._log_startup()
+        if self.comment_screenshot_enabled:
+            try:
+                await self.screenshot_pool.start()
+            except Exception as exc:
+                logger.warning("评论截图浏览器池预热失败，将在首个任务时重试: %s", exc, exc_info=True)
         try:
             while not self.stop_event.is_set():
                 risk_pause = False
@@ -159,6 +180,7 @@ class TopicUserMonitor:
                     break
         finally:
             await self._drain_notification_tasks()
+            await self.screenshot_pool.close()
 
     def request_stop(self, signal_name: str = "") -> None:
         if self.stop_event.is_set():
@@ -685,6 +707,7 @@ class TopicUserMonitor:
             "parent_comment_id": comment_event.get("parent_comment_id") or "",
             "target_uid": uid,
             "target_name": comment_event.get("target_name") or "",
+            "avatar_url": comment_event.get("avatar_url") or "",
             "commented_at": comment_event.get("commented_at") or discovered_at,
             "discovered_at": discovered_at,
             "comment_text": comment_event.get("content") or "",
@@ -802,20 +825,50 @@ class TopicUserMonitor:
             await self._send_notification_record(record)
 
     async def _capture_comment_screenshot_with_timeout(self, event: dict[str, Any]) -> Path | None:
-        async def capture_with_worker() -> Path | None:
-            async with self.screenshot_semaphore:
-                return await self._maybe_capture_comment_screenshot(event)
-
+        fallback_reason = "capture_failed"
         try:
-            return await asyncio.wait_for(
-                capture_with_worker(),
+            result = await asyncio.wait_for(
+                self._maybe_capture_comment_screenshot(event),
                 timeout=self.screenshot_total_timeout_seconds,
             )
+            if result:
+                return result
         except asyncio.TimeoutError:
             logger.warning(
-                "评论截图超过总等待预算，立即降级为文字通知: event_id=%s timeout=%.1fs",
+                "评论截图超过总等待预算，改生成 API 提示图: event_id=%s timeout=%.1fs",
                 event.get("event_id"),
                 self.screenshot_total_timeout_seconds,
+            )
+            fallback_reason = "total_timeout"
+        return await self._render_comment_screenshot_fallback(event, fallback_reason)
+
+    async def _render_comment_screenshot_fallback(self, event: dict[str, Any], reason: str) -> Path | None:
+        output_path = self._comment_screenshot_output_path(event)
+        raw = event.get("raw") or {}
+        try:
+            return await asyncio.wait_for(
+                self.screenshot_pool.render_fallback(
+                    commenter_name=str(event.get("target_name") or "用户"),
+                    comment_text=str(event.get("comment_text") or event.get("content") or ""),
+                    commented_at=str(event.get("commented_at") or event.get("discovered_at") or ""),
+                    avatar_url=str(event.get("avatar_url") or raw.get("avatar_url") or ""),
+                    output_path=output_path,
+                    event_id=str(event.get("event_id") or ""),
+                ),
+                timeout=self.screenshot_fallback_timeout_seconds,
+            )
+        except Exception as exc:
+            if output_path.exists():
+                try:
+                    output_path.unlink()
+                except OSError:
+                    logger.debug("删除失败的 API 提示图失败: path=%s", output_path, exc_info=True)
+            logger.warning(
+                "API 提示图生成失败，继续发送文字通知: event_id=%s reason=%s error=%s",
+                event.get("event_id"),
+                reason,
+                _format_exception(exc),
+                exc_info=True,
             )
             return None
 
@@ -875,20 +928,18 @@ class TopicUserMonitor:
                         self.screenshot_retry_attempts,
                         self.screenshot_attempt_timeout_seconds,
                     )
-                    result = await asyncio.wait_for(
-                        capture_comment_screenshot(
-                            dynamic_url=str(event["dynamic_url"]),
-                            comment_text=str(event.get("content") or ""),
-                            output_path=output_path,
-                            credential_file=credential_file,
-                            comment_id=str(event.get("raw", {}).get("rpid") or ""),
-                            comment_level=str(event.get("comment_level") or ""),
-                            viewport_width=int(getattr(config, "SCREENSHOT_VIEWPORT_WIDTH", 1000)),
-                            viewport_height=int(getattr(config, "SCREENSHOT_VIEWPORT_HEIGHT", 1400)),
-                            device_scale_factor=int(getattr(config, "SCREENSHOT_DEVICE_SCALE_FACTOR", 2)),
-                            timeout_ms=int(getattr(config, "SCREENSHOT_TIMEOUT_MS", 20000)),
-                        ),
-                        timeout=self.screenshot_attempt_timeout_seconds,
+                    result = await self.screenshot_pool.capture(
+                        dynamic_url=str(event["dynamic_url"]),
+                        comment_text=str(event.get("content") or ""),
+                        output_path=output_path,
+                        credential_file=credential_file,
+                        comment_id=str(event.get("raw", {}).get("rpid") or ""),
+                        comment_level=str(event.get("comment_level") or ""),
+                        root_comment_id=str(event.get("raw", {}).get("root") or ""),
+                        timeout_ms=int(getattr(config, "SCREENSHOT_TIMEOUT_MS", 20000)),
+                        event_id=str(event.get("event_id") or ""),
+                        queue_timeout_seconds=self.screenshot_queue_timeout_seconds,
+                        execution_timeout_seconds=self.screenshot_attempt_timeout_seconds,
                     )
                     if attempt > 1:
                         logger.info("评论截图重试成功: event_id=%s attempt=%s", event.get("event_id"), attempt)
@@ -916,7 +967,7 @@ class TopicUserMonitor:
 
             if last_error:
                 logger.warning(
-                    "评论截图失败，继续发送文字通知: event_id=%s attempts=%s error=%s",
+                    "评论截图失败，改生成 API 提示图: event_id=%s attempts=%s error=%s",
                     event.get("event_id"),
                     self.screenshot_retry_attempts,
                     _format_exception(last_error),
@@ -924,7 +975,7 @@ class TopicUserMonitor:
                 )
             return None
         except Exception as exc:
-            logger.warning("评论截图失败，继续发送文字通知: event_id=%s error=%s", event.get("event_id"), exc, exc_info=True)
+            logger.warning("评论截图失败，改生成 API 提示图: event_id=%s error=%s", event.get("event_id"), exc, exc_info=True)
             return None
 
     def _log_startup(self) -> None:
@@ -964,12 +1015,15 @@ class TopicUserMonitor:
         logger.info("日志文件: %s", config.LOG_FILE)
         logger.info("活动留档数据库: %s", self.archive.path)
         logger.info(
-            "评论截图: %s | 目录: %s | retry=%s | attempt_timeout=%.1fs | total_timeout=%.1fs | retry_delay=%.1fs",
+            "评论截图: %s | 目录: %s | persistent_browser=true | workers=%s | retry=%s | queue_timeout=%.1fs | attempt_timeout=%.1fs | total_timeout=%.1fs | fallback_timeout=%.1fs | retry_delay=%.1fs",
             "启用" if self.comment_screenshot_enabled else "禁用",
             getattr(config, "SCREENSHOT_DIR", "N/A"),
+            self.screenshot_workers,
             self.screenshot_retry_attempts,
+            self.screenshot_queue_timeout_seconds,
             self.screenshot_attempt_timeout_seconds,
             self.screenshot_total_timeout_seconds,
+            self.screenshot_fallback_timeout_seconds,
             self.screenshot_retry_delay_seconds,
         )
         logger.info("=" * 72)
