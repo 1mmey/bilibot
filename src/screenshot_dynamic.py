@@ -596,8 +596,13 @@ async def capture_comment_screenshot_on_page(
     try:
         stage_started = time.perf_counter()
         trace["stage"] = "navigation"
-        await page.goto(comment_url(dynamic_url), wait_until="commit", timeout=timeout_ms)
-        await page.locator("body").wait_for(state="attached", timeout=min(timeout_ms, 5000))
+        target_url = comment_url(dynamic_url)
+        navigation_deadline = stage_started + max(1, timeout_ms) / 1000
+        response = await page.goto(target_url, wait_until="commit", timeout=timeout_ms)
+        trace["response_status"] = getattr(response, "status", "-") if response is not None else "-"
+        trace["final_url"] = str(getattr(page, "url", "") or target_url)
+        remaining_ms = max(1, int((navigation_deadline - time.perf_counter()) * 1000))
+        await page.locator("body").wait_for(state="attached", timeout=remaining_ms)
         timings["navigation"] = time.perf_counter() - stage_started
 
         stage_started = time.perf_counter()
@@ -629,10 +634,12 @@ async def capture_comment_screenshot_on_page(
         timings["screenshot"] = time.perf_counter() - stage_started
         trace["stage"] = "done"
         logger.info(
-            "评论截图成功: %s | event_id=%s worker=%s queue_wait=%.3fs navigation=%.2fs prepare=%.2fs locate=%.2fs screenshot=%.2fs total=%.2fs",
+            "评论截图成功: %s | event_id=%s worker=%s status=%s final_url=%s queue_wait=%.3fs navigation=%.2fs prepare=%.2fs locate=%.2fs screenshot=%.2fs total=%.2fs",
             output,
             trace.get("event_id") or "-",
             trace.get("worker_id") or "-",
+            trace.get("response_status", "-"),
+            trace.get("final_url") or "-",
             float(trace.get("queue_wait") or 0),
             timings.get("navigation", 0),
             timings.get("prepare", 0),
@@ -644,11 +651,14 @@ async def capture_comment_screenshot_on_page(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        trace["final_url"] = str(getattr(page, "url", "") or trace.get("final_url") or "-")
         logger.warning(
-            "评论截图阶段失败: event_id=%s worker=%s stage=%s elapsed=%.2fs error=%s",
+            "评论截图阶段失败: event_id=%s worker=%s stage=%s status=%s final_url=%s elapsed=%.2fs error=%s",
             trace.get("event_id") or "-",
             trace.get("worker_id") or "-",
             trace.get("stage") or "unknown",
+            trace.get("response_status", "-"),
+            trace.get("final_url") or "-",
             time.perf_counter() - trace["started"],
             exc,
         )

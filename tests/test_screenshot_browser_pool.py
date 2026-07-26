@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -215,5 +216,59 @@ def test_fallback_render_uses_dedicated_context_and_escapes_api_text(tmp_path) -
         assert "-webkit-line-clamp" not in context.pages[0].html
         assert "min-height: 306px" in context.pages[0].html
         await pool.close()
+
+    asyncio.run(run())
+
+
+def test_navigation_uses_full_budget_and_logs_response_context(tmp_path, caplog) -> None:
+    class SlowBodyLocator:
+        timeout = 0
+
+        async def wait_for(self, state, timeout) -> None:
+            assert state == "attached"
+            self.timeout = timeout
+            raise TimeoutError("body remained unavailable")
+
+    class Response:
+        status = 200
+
+    class NavigationPage:
+        url = "https://www.bilibili.com/opus/123"
+
+        def __init__(self):
+            self.body = SlowBodyLocator()
+            self.goto_args = None
+
+        async def goto(self, url, **kwargs):
+            self.goto_args = (url, kwargs)
+            return Response()
+
+        def locator(self, selector):
+            assert selector == "body"
+            return self.body
+
+    async def run() -> None:
+        page = NavigationPage()
+        trace = {"event_id": "navigation-test", "worker_id": 1}
+        caplog.set_level(logging.WARNING, logger=screenshot_dynamic.__name__)
+
+        with pytest.raises(TimeoutError, match="body remained unavailable"):
+            await screenshot_dynamic.capture_comment_screenshot_on_page(
+                page=page,
+                dynamic_url="https://t.bilibili.com/123",
+                comment_text="hello",
+                output_path=tmp_path / "unused.png",
+                timeout_ms=20000,
+                trace=trace,
+            )
+
+        assert page.goto_args == (
+            "https://t.bilibili.com/123?comment_on=1",
+            {"wait_until": "commit", "timeout": 20000},
+        )
+        assert page.body.timeout > 15000
+        assert trace["response_status"] == 200
+        assert trace["final_url"] == "https://www.bilibili.com/opus/123"
+        assert "status=200 final_url=https://www.bilibili.com/opus/123" in caplog.text
 
     asyncio.run(run())
