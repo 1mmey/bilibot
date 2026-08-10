@@ -27,7 +27,7 @@ def make_behavior_monitor():
     monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
     monitor.dynamic_hot_size = 20
     monitor.dynamic_patrol_size = 10
-    monitor.dynamic_patrol_overlap = 2
+    monitor.dynamic_patrol_overlap = 1
     monitor.dynamic_active_size = 30
     monitor.dynamic_active_overlap = 5
     monitor.dynamic_active_timeout_seconds = 30 * 60

@@ -12,11 +12,11 @@ TOPIC_ID = 66066  # 话题ID
 TARGET_UIDS = [123456789]  # 目标用户UID列表（支持多个）
 
 # 监控参数
-CHECK_INTERVAL = 5  # 每轮结束后的等待时间（秒）
+CHECK_INTERVAL = 5  # 相邻话题列表轮询开始时间的目标间隔（秒）
 REQUEST_DELAY = 0.5  # 单个 worker 内阶段延迟（秒）
 DYNAMIC_HOT_SIZE = 20  # 常态每轮优先深查的最新动态数量
 DYNAMIC_PATROL_SIZE = 10  # 常态每轮向旧巡航的动态数量
-DYNAMIC_PATROL_OVERLAP = 2  # 相邻巡航批次的重叠数量
+DYNAMIC_PATROL_OVERLAP = 1  # 相邻巡航批次保留 1 条边界复查，缩短完整巡航周期
 DYNAMIC_ACTIVE_SIZE = 30  # 命中后围绕最旧命中点重复跟随的动态数量
 DYNAMIC_ACTIVE_OVERLAP = 5  # 相邻追赶批次的重叠数量
 DYNAMIC_ACTIVE_TIMEOUT_SECONDS = 1800  # 最后一次命中多久后退出追赶模式
@@ -28,6 +28,7 @@ DYNAMIC_FETCH_MARGIN = 20  # 锚点定位时额外拉取的动态数量
 DYNAMIC_PAGE_DELAY = 0.3  # 话题动态多页拉取时的页间延迟
 USE_MULTI_CREDENTIAL = True  # 是否启用多账号轮询
 DYNAMIC_SCAN_WORKERS = 5  # 同时深查互动和评论的动态数量；单凭据实测7会触发风控
+DYNAMIC_PATROL_DEADLINE_SECONDS = 60  # 旧区任务进入队列后的目标完成期限，用于兼顾新区延迟和最坏巡航时间
 MAX_REACTION_PAGES = 1  # 单条动态最多检查的互动页数
 MAX_COMMENT_PAGES = 1  # 单条动态最多检查的评论页数
 MAX_SUB_COMMENT_PAGES = 1  # 每条一级评论最多检查的子评论页数

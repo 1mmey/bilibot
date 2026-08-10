@@ -143,7 +143,7 @@ USE_MULTI_CREDENTIAL = True
 ```python
 DYNAMIC_HOT_SIZE = 20
 DYNAMIC_PATROL_SIZE = 10
-DYNAMIC_PATROL_OVERLAP = 2
+DYNAMIC_PATROL_OVERLAP = 1
 DYNAMIC_ACTIVE_SIZE = 30
 DYNAMIC_ACTIVE_OVERLAP = 5
 DYNAMIC_ACTIVE_TIMEOUT_SECONDS = 1800
@@ -153,9 +153,10 @@ DYNAMIC_MAX_AGE_HOURS = 24
 DYNAMIC_FEED_LIMIT_MAX = 240
 DYNAMIC_FETCH_MARGIN = 20
 DYNAMIC_PAGE_DELAY = 0.3
+DYNAMIC_PATROL_DEADLINE_SECONDS = 60
 ```
 
-常态模式每轮并行检查最新 20 条和一个向旧移动的 10 条巡航批次；命中新活动后，改为围绕最旧命中点重复检查 30 条，只有出现更旧的新命中才继续向旧移动，并每 60 秒检查最新 5 条作为哨兵。追赶到 24 小时边界后会继续运行 10 条旧区巡航兜底，不会在会话超时前停止旧区检查。
+`CHECK_INTERVAL` 是相邻话题列表轮询开始时间的目标间隔，不再是上一轮结束后的额外等待。动态深查由常驻优先队列持续执行：最新区和追赶区按短周期优先，旧区任务超过 `DYNAMIC_PATROL_DEADLINE_SECONDS` 后会获得更高优先级。常态模式每轮选择最新 20 条和一个向旧移动的 10 条巡航批次；命中新活动后，改为围绕最旧命中点重复检查 30 条，只有出现更旧的新命中才继续向旧移动，并每 60 秒检查最新 5 条作为哨兵。追赶到 24 小时边界后会继续运行 10 条旧区巡航兜底。
 
 互动和评论页预算：
 

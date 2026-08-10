@@ -282,3 +282,302 @@ def test_dynamic_scan_failure_logs_dynamic_id_and_stage(caplog) -> None:
     assert "batch=1" in caplog.text
     assert "dyn=123456789012.." in caplog.text
     assert "stage=comment" in caplog.text
+
+
+def make_continuous_queue_monitor(module):
+    monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
+    monitor.scan_queue = asyncio.PriorityQueue()
+    monitor.scan_pending_ids = set()
+    monitor.scan_latest_items = {}
+    monitor.scan_last_completed_at = {}
+    monitor.scan_batches = {}
+    monitor.scan_sequence = 0
+    monitor.scan_batch_sequence = 0
+    monitor.total_checks = 1
+    monitor.check_interval = 5
+    monitor.dynamic_hot_size = 20
+    monitor.dynamic_patrol_deadline_seconds = 60
+    return monitor
+
+
+def test_continuous_queue_prioritizes_hot_items_and_deduplicates(monkeypatch) -> None:
+    module = load_monitor_module()
+    monitor = make_continuous_queue_monitor(module)
+    monkeypatch.setattr(module.time, "monotonic", lambda: 100.0)
+    hot = {"id_str": "hot"}
+    patrol = {"id_str": "patrol"}
+
+    assert monitor._enqueue_scan_candidates(
+        [(21, patrol), (1, hot)],
+        [hot, patrol],
+        mode="normal",
+        was_active=False,
+    ) == 2
+    assert monitor._enqueue_scan_candidates(
+        [(1, {"id_str": "hot"})],
+        [hot, patrol],
+        mode="normal",
+        was_active=False,
+    ) == 0
+
+    first = monitor.scan_queue.get_nowait()
+    second = monitor.scan_queue.get_nowait()
+    assert first[5] == "hot"
+    assert second[5] == "patrol"
+    assert first[0] == 100.0
+    assert second[0] == 160.0
+    monitor.scan_queue.task_done()
+    monitor.scan_queue.task_done()
+
+
+def test_continuous_queue_promotes_overdue_patrol_ahead_of_newer_hot_work(monkeypatch) -> None:
+    module = load_monitor_module()
+    monitor = make_continuous_queue_monitor(module)
+    monitor.scan_last_completed_at = {"hot": 99.0, "patrol": 30.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: 100.0)
+    hot = {"id_str": "hot"}
+    patrol = {"id_str": "patrol"}
+
+    monitor._enqueue_scan_candidates(
+        [(1, hot), (21, patrol)],
+        [hot, patrol],
+        mode="normal",
+        was_active=False,
+    )
+
+    first = monitor.scan_queue.get_nowait()
+    second = monitor.scan_queue.get_nowait()
+    assert first[5] == "patrol"
+    assert first[0] == 90.0
+    assert second[5] == "hot"
+    assert second[0] == 104.0
+    monitor.scan_queue.task_done()
+    monitor.scan_queue.task_done()
+
+
+def test_continuous_worker_finishes_batch_without_round_barrier() -> None:
+    module = load_monitor_module()
+
+    async def run() -> None:
+        monitor = make_continuous_queue_monitor(module)
+        monitor.scan_resume_event = asyncio.Event()
+        monitor.scan_resume_event.set()
+        monitor.scan_risk_error = None
+        monitor.request_delay = 0
+        monitor.dynamic_active_last_hit_at = 0
+
+        async def scan_dynamic(depth, total, dyn_item, worker_id):
+            return 0, 0, False
+
+        monitor._scan_dynamic = scan_dynamic
+        monitor._enqueue_scan_candidates(
+            [(1, {"id_str": "one"})],
+            [{"id_str": "one"}],
+            mode="normal",
+            was_active=False,
+        )
+        worker = asyncio.create_task(monitor._continuous_scan_worker(1))
+        await asyncio.wait_for(monitor.scan_queue.join(), timeout=1)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+        assert monitor.scan_pending_ids == set()
+        assert monitor.scan_batches == {}
+        assert "one" in monitor.scan_last_completed_at
+
+    asyncio.run(run())
+
+
+def test_continuous_worker_skips_request_delay_after_final_task(monkeypatch) -> None:
+    module = load_monitor_module()
+    real_sleep = asyncio.sleep
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(module.asyncio, "sleep", fake_sleep)
+
+    async def run() -> None:
+        monitor = make_continuous_queue_monitor(module)
+        monitor.scan_resume_event = asyncio.Event()
+        monitor.scan_resume_event.set()
+        monitor.scan_risk_error = None
+        monitor.request_delay = 0.5
+
+        async def scan_dynamic(depth, total, dyn_item, worker_id):
+            return 0, 0, True
+
+        monitor._scan_dynamic = scan_dynamic
+        monitor._enqueue_scan_candidates(
+            [(1, {"id_str": "one"})],
+            [{"id_str": "one"}],
+            mode="normal",
+            was_active=False,
+        )
+        worker = asyncio.create_task(monitor._continuous_scan_worker(1))
+        await asyncio.wait_for(monitor.scan_queue.join(), timeout=1)
+        await real_sleep(0)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(run())
+    assert sleeps == []
+
+
+def test_round_interval_is_measured_from_round_start(monkeypatch) -> None:
+    module = load_monitor_module()
+    monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
+    monitor.comment_screenshot_enabled = False
+    monitor.stop_event = asyncio.Event()
+    monitor.check_interval = 5
+    monitor.scan_risk_error = None
+    monitor.scan_resume_event = asyncio.Event()
+    monitor.scan_resume_event.set()
+    monitor.scan_queue = types.SimpleNamespace(qsize=lambda: 0)
+    waits = []
+
+    class FakePool:
+        async def close(self):
+            return None
+
+    async def run_once():
+        return None
+
+    async def wait_for_stop(seconds):
+        waits.append(seconds)
+        return True
+
+    async def no_op():
+        return None
+
+    monitor.screenshot_pool = FakePool()
+    monitor.run_once = run_once
+    monitor._wait_for_stop = wait_for_stop
+    monitor._stop_scan_workers = no_op
+    monitor._drain_notification_tasks = no_op
+    monitor._start_scan_workers = lambda: None
+    monitor._log_startup = lambda: None
+    clock = iter([100.0, 103.0])
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+
+    asyncio.run(monitor.run_forever())
+    assert waits == [2.0]
+
+
+def test_dynamic_events_are_handled_as_each_probe_stage_finishes() -> None:
+    module = load_monitor_module()
+    monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
+    monitor.max_reaction_pages = 1
+    monitor.max_comment_pages = 1
+    monitor.max_sub_comment_pages = 1
+    monitor.sub_comment_page_size = 10
+    monitor.request_delay = 0
+    monitor.target_uids = [1]
+    monitor.cred_manager = types.SimpleNamespace(get_credential=lambda: (object(), "test"))
+    handled = []
+
+    class FakeClient:
+        async def find_target_reactions(self, **kwargs):
+            assert handled == ["publish"]
+            return [{"event_type": "like"}], {}
+
+        async def find_target_comments(self, **kwargs):
+            assert handled == ["publish", "like"]
+            return [{"event_type": "comment"}], {}
+
+    async def handle_event(event):
+        handled.append(event["event_type"])
+        return True
+
+    monitor.client = FakeClient()
+    monitor._handle_event = handle_event
+    monitor._build_publish_events = lambda context: [{"event_type": "publish"}]
+    monitor._build_reaction_event = lambda context, event: dict(event)
+    monitor._build_comment_event = lambda context, event: dict(event)
+
+    dyn_item = {
+        "id_str": "1",
+        "modules": {
+            "module_author": {},
+            "module_dynamic": {},
+            "module_stat": {
+                "like": {"count": 1},
+                "forward": {"count": 0},
+                "comment": {"count": 1},
+            },
+        },
+    }
+
+    result = asyncio.run(monitor._scan_dynamic(1, 1, dyn_item, 1))
+    assert result == (3, 3, True)
+    assert handled == ["publish", "like", "comment"]
+
+
+def test_partial_discovery_still_triggers_pursuit_when_later_stage_fails() -> None:
+    module = load_monitor_module()
+
+    async def run() -> None:
+        monitor = make_continuous_queue_monitor(module)
+        monitor.scan_resume_event = asyncio.Event()
+        monitor.scan_resume_event.set()
+        monitor.scan_risk_error = None
+        monitor.request_delay = 0
+        monitor.max_reaction_pages = 1
+        monitor.max_comment_pages = 1
+        monitor.max_sub_comment_pages = 1
+        monitor.sub_comment_page_size = 10
+        monitor.target_uids = [1]
+        monitor.cred_manager = types.SimpleNamespace(get_credential=lambda: (object(), "test"))
+        handled = []
+        hits = []
+
+        class FakeClient:
+            async def find_target_reactions(self, **kwargs):
+                return [{"event_type": "like"}], {}
+
+            async def find_target_comments(self, **kwargs):
+                raise RuntimeError("comment probe failed")
+
+        async def handle_event(event):
+            handled.append(event["event_type"])
+            return True
+
+        monitor.client = FakeClient()
+        monitor._handle_event = handle_event
+        monitor._build_publish_events = lambda context: [{"event_type": "publish"}]
+        monitor._build_reaction_event = lambda context, event: dict(event)
+        monitor._build_comment_event = lambda context, event: dict(event)
+        monitor._record_dynamic_hit = lambda dynamics, depth, was_active: hits.append(
+            (depth, was_active)
+        )
+
+        dyn_item = {
+            "id_str": "one",
+            "modules": {
+                "module_author": {},
+                "module_dynamic": {},
+                "module_stat": {
+                    "like": {"count": 1},
+                    "forward": {"count": 0},
+                    "comment": {"count": 1},
+                },
+            },
+        }
+        monitor._enqueue_scan_candidates(
+            [(1, dyn_item)],
+            [dyn_item],
+            mode="normal",
+            was_active=False,
+        )
+
+        worker = asyncio.create_task(monitor._continuous_scan_worker(1))
+        await asyncio.wait_for(monitor.scan_queue.join(), timeout=1)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+        assert handled == ["publish", "like"]
+        assert hits == [(1, False)]
+        assert monitor.scan_batches == {}
+
+    asyncio.run(run())

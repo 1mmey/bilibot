@@ -160,7 +160,8 @@ class BiliTopicClient:
             offset = reaction_data.get("offset", "")
             if not offset:
                 break
-            await asyncio.sleep(page_delay)
+            if page < max_pages and page_delay > 0:
+                await asyncio.sleep(page_delay)
 
         elapsed = time.time() - start_time
         stats = {
@@ -301,13 +302,15 @@ class BiliTopicClient:
                             root_rpid=root_rpid,
                         )
 
-                    if len(sub_replies) < sub_page_size:
+                    if len(sub_replies) < sub_page_size or sub_page_index >= max_sub_pages:
                         break
-                    await asyncio.sleep(page_delay)
+                    if page_delay > 0:
+                        await asyncio.sleep(page_delay)
 
-            if not replies:
+            if not replies or page_index >= max_pages:
                 break
-            await asyncio.sleep(page_delay)
+            if page_delay > 0:
+                await asyncio.sleep(page_delay)
 
         elapsed = time.time() - start_time
         stats = {

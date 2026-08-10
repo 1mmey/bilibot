@@ -7,6 +7,7 @@ import re
 import signal
 import time
 from collections import deque
+from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,22 @@ EVENT_LABELS = {
 }
 
 
+@dataclass
+class _ContinuousScanBatch:
+    check_number: int
+    mode: str
+    dynamics: list[dict[str, Any]]
+    was_active: bool
+    selected_count: int
+    enqueued_count: int
+    started_at: float
+    pending_count: int = 0
+    candidate_event_count: int = 0
+    new_event_count: int = 0
+    deepest_new_depth: int | None = None
+    failed_count: int = 0
+
+
 class TopicUserMonitor:
     def __init__(self):
         self.topic_id = int(config.TOPIC_ID)
@@ -42,7 +59,7 @@ class TopicUserMonitor:
         self.dynamic_patrol_size = max(1, int(getattr(config, "DYNAMIC_PATROL_SIZE", 10)))
         self.dynamic_patrol_overlap = min(
             self.dynamic_patrol_size - 1,
-            max(0, int(getattr(config, "DYNAMIC_PATROL_OVERLAP", 2))),
+            max(0, int(getattr(config, "DYNAMIC_PATROL_OVERLAP", 1))),
         )
         self.dynamic_active_size = max(1, int(getattr(config, "DYNAMIC_ACTIVE_SIZE", 30)))
         self.dynamic_active_overlap = min(
@@ -69,6 +86,10 @@ class TopicUserMonitor:
         self.dynamic_fetch_margin = max(0, int(getattr(config, "DYNAMIC_FETCH_MARGIN", 20)))
         self.dynamic_page_delay = max(0.0, float(getattr(config, "DYNAMIC_PAGE_DELAY", min(self.request_delay, 0.3))))
         self.check_workers = max(1, int(getattr(config, "DYNAMIC_SCAN_WORKERS", 5)))
+        self.dynamic_patrol_deadline_seconds = max(
+            float(self.check_interval),
+            float(getattr(config, "DYNAMIC_PATROL_DEADLINE_SECONDS", 60)),
+        )
         self.dynamic_patrol_anchor_id = ""
         self.dynamic_patrol_anchor_depth = self.dynamic_hot_size + 1
         self.dynamic_active_anchor_id = ""
@@ -136,6 +157,19 @@ class TopicUserMonitor:
         self.active_notification_outbox_ids: set[int] = set()
         self.pending_screenshot_outbox_ids: set[int] = set()
         self.stop_event = asyncio.Event()
+        self.scan_queue: asyncio.PriorityQueue[
+            tuple[float, int, int, int, int, str, dict[str, Any]]
+        ] = asyncio.PriorityQueue()
+        self.scan_worker_tasks: set[asyncio.Task[None]] = set()
+        self.scan_pending_ids: set[str] = set()
+        self.scan_latest_items: dict[str, dict[str, Any]] = {}
+        self.scan_last_completed_at: dict[str, float] = {}
+        self.scan_batches: dict[int, _ContinuousScanBatch] = {}
+        self.scan_sequence = 0
+        self.scan_batch_sequence = 0
+        self.scan_risk_error: Exception | None = None
+        self.scan_resume_event = asyncio.Event()
+        self.scan_resume_event.set()
         self.shutdown_drain_timeout_seconds = max(
             0.0,
             float(getattr(config, "SHUTDOWN_DRAIN_TIMEOUT_SECONDS", 30)),
@@ -151,11 +185,17 @@ class TopicUserMonitor:
                 await self.screenshot_pool.start()
             except Exception as exc:
                 logger.warning("评论截图浏览器池预热失败，将在首个任务时重试: %s", exc, exc_info=True)
+        self._start_scan_workers()
         try:
             while not self.stop_event.is_set():
+                round_started = time.monotonic()
                 risk_pause = False
                 try:
+                    if self.scan_risk_error is not None:
+                        raise self.scan_risk_error
                     await self.run_once()
+                    if self.scan_risk_error is not None:
+                        raise self.scan_risk_error
                 except ResponseCodeException as exc:
                     logger.error("API 错误: %s", exc)
                     if _is_risk_exception(exc):
@@ -171,14 +211,28 @@ class TopicUserMonitor:
                         await self.notifier.send(warning)
                         risk_pause = True
 
-                if risk_pause and await self._wait_for_stop(300):
-                    break
+                if risk_pause:
+                    self.scan_resume_event.clear()
+                    if await self._wait_for_stop(300):
+                        break
+                    self.scan_risk_error = None
+                    self.scan_resume_event.set()
+                    continue
                 if self.stop_event.is_set():
                     break
-                logger.debug("等待 %s 秒后开始下一轮", self.check_interval)
-                if await self._wait_for_stop(self.check_interval):
+                round_elapsed = time.monotonic() - round_started
+                wait_seconds = max(0.0, self.check_interval - round_elapsed)
+                logger.debug(
+                    "按目标轮次周期等待 %.2f 秒: target=%ss elapsed=%.2fs queue=%s",
+                    wait_seconds,
+                    self.check_interval,
+                    round_elapsed,
+                    self.scan_queue.qsize(),
+                )
+                if await self._wait_for_stop(wait_seconds):
                     break
         finally:
+            await self._stop_scan_workers()
             await self._drain_notification_tasks()
             await self.screenshot_pool.close()
 
@@ -198,6 +252,38 @@ class TopicUserMonitor:
         except asyncio.TimeoutError:
             return False
         return True
+
+    def _start_scan_workers(self) -> None:
+        if self.scan_worker_tasks:
+            return
+        for worker_id in range(1, self.check_workers + 1):
+            task = asyncio.create_task(self._continuous_scan_worker(worker_id))
+            self.scan_worker_tasks.add(task)
+            task.add_done_callback(self.scan_worker_tasks.discard)
+        logger.info("持续动态深查 worker 已启动: workers=%s", self.check_workers)
+
+    async def _stop_scan_workers(self) -> None:
+        tasks = [task for task in self.scan_worker_tasks if not task.done()]
+        if not tasks:
+            return
+        if self.shutdown_drain_timeout_seconds > 0 and not self.scan_resume_event.is_set():
+            self.scan_resume_event.set()
+        if self.shutdown_drain_timeout_seconds > 0:
+            try:
+                await asyncio.wait_for(
+                    self.scan_queue.join(),
+                    timeout=self.shutdown_drain_timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "持续深查队列未在退出期限内清空: queued=%s pending=%s",
+                    self.scan_queue.qsize(),
+                    len(self.scan_pending_ids),
+                )
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        logger.info("持续动态深查 worker 已停止")
 
     async def _drain_notification_tasks(self) -> None:
         tasks = [task for task in self.notification_tasks if not task.done()]
@@ -227,7 +313,6 @@ class TopicUserMonitor:
         active_mode = self._dynamic_active(now)
         dynamic_limit = self._dynamic_fetch_limit(active_mode)
         dynamics = await self.client.get_topic_latest_dynamics(self.topic_id, dynamic_limit, page_delay=self.dynamic_page_delay)
-        await asyncio.sleep(self.request_delay)
 
         if not dynamics:
             logger.warning("本轮未获取到动态，跳过深度检查")
@@ -257,39 +342,186 @@ class TopicUserMonitor:
             logger.info("本轮没有到期的动态候选，等待下一轮")
             return
 
-        scan_started = time.time()
-        candidate_count, new_count, deepest_new_depth = await self._scan_dynamics(candidates)
-        scan_elapsed = time.time() - scan_started
-        self._commit_dynamic_selection(selection, now)
-        logger.info(
-            "并发查询完成 | workers=%s | 候选动态=%s | 候选活动=%s | 查询耗时=%.1fs",
-            min(self.check_workers, len(candidates)),
-            len(candidates),
-            candidate_count,
-            scan_elapsed,
+        enqueued_count = self._enqueue_scan_candidates(
+            candidates,
+            dynamics,
+            mode=str(selection["mode"]),
+            was_active=active_mode,
         )
-
-        if new_count > 0 and deepest_new_depth is not None:
-            self._record_dynamic_hit(
-                dynamics,
-                deepest_new_depth,
-                was_active=active_mode,
-            )
+        self._commit_dynamic_selection(selection, now)
 
         elapsed = time.time() - check_start
         cred_usage = ", ".join(f"{name}:{count}" for name, count in self.cred_manager.get_stats())
         logger.info(
-            "【第 %s 轮检查】结束 | mode=%s | 新活动=%s | 候选动态=%s | 拉取动态=%s | 耗时=%.1fs | 累计活动=%s | 历史事件=%s | 账号使用=[%s]",
+            "【第 %s 轮检查】结束 | mode=%s | 候选动态=%s | 新入队=%s | 队列=%s | 拉取动态=%s | 调度耗时=%.1fs | 累计活动=%s | 历史事件=%s | 账号使用=[%s]",
             self.total_checks,
             selection["mode"],
-            new_count,
             len(candidates),
+            enqueued_count,
+            self.scan_queue.qsize(),
             len(dynamics),
             elapsed,
             self.total_found,
             self.archive.count(),
             cred_usage,
         )
+
+    def _enqueue_scan_candidates(
+        self,
+        candidates: list[tuple[int, dict[str, Any]]],
+        dynamics: list[dict[str, Any]],
+        mode: str,
+        was_active: bool,
+    ) -> int:
+        self.scan_batch_sequence += 1
+        batch_id = self.scan_batch_sequence
+        enqueued_at = time.monotonic()
+        enqueued_count = 0
+
+        for depth, dyn_item in candidates:
+            dyn_id = _dynamic_id(dyn_item)
+            if not dyn_id:
+                continue
+            self.scan_latest_items[dyn_id] = dyn_item
+            if dyn_id in self.scan_pending_ids:
+                continue
+
+            self.scan_pending_ids.add(dyn_id)
+            self.scan_sequence += 1
+            lane = 0 if mode == "active" or depth <= self.dynamic_hot_size else 1
+            target_interval = (
+                max(0.1, float(self.check_interval))
+                if lane == 0
+                else self.dynamic_patrol_deadline_seconds
+            )
+            last_completed_at = self.scan_last_completed_at.get(dyn_id)
+            if last_completed_at is not None:
+                deadline = last_completed_at + target_interval
+            elif lane == 0:
+                deadline = enqueued_at
+            else:
+                deadline = enqueued_at + target_interval
+            self.scan_queue.put_nowait(
+                (deadline, lane, self.scan_sequence, batch_id, depth, dyn_id, dyn_item)
+            )
+            enqueued_count += 1
+
+        if enqueued_count:
+            self.scan_batches[batch_id] = _ContinuousScanBatch(
+                check_number=self.total_checks,
+                mode=mode,
+                dynamics=list(dynamics),
+                was_active=was_active,
+                selected_count=len(candidates),
+                enqueued_count=enqueued_count,
+                started_at=enqueued_at,
+                pending_count=enqueued_count,
+            )
+        return enqueued_count
+
+    async def _continuous_scan_worker(self, worker_id: int) -> None:
+        while True:
+            await self.scan_resume_event.wait()
+            deadline, lane, sequence, batch_id, depth, dyn_id, queued_item = await self.scan_queue.get()
+            del deadline, lane, sequence
+            probed = False
+            try:
+                dyn_item = self.scan_latest_items.get(dyn_id, queued_item)
+                batch = self.scan_batches.get(batch_id)
+                total = batch.selected_count if batch else 1
+                event_count, new_count, probed = await self._scan_dynamic(depth, total, dyn_item, worker_id)
+                self.scan_last_completed_at[dyn_id] = time.monotonic()
+                self._complete_scan_item(batch_id, depth, event_count, new_count, failed=False)
+            except ResponseCodeException as exc:
+                self._register_scan_risk(exc)
+                event_count, new_count, probed = _scan_exception_progress(exc)
+                self._complete_scan_item(batch_id, depth, event_count, new_count, failed=True)
+                logger.error(
+                    "持续深查触发 API 错误: worker=%s depth=%s dyn=%s stage=%s error=%s",
+                    worker_id,
+                    depth,
+                    _short_dyn_id(dyn_id),
+                    _scan_exception_stage(exc),
+                    exc,
+                    exc_info=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if _is_risk_exception(exc):
+                    self._register_scan_risk(exc)
+                    log = logger.error
+                else:
+                    log = logger.warning
+                event_count, new_count, probed = _scan_exception_progress(exc)
+                self._complete_scan_item(batch_id, depth, event_count, new_count, failed=True)
+                log(
+                    "持续深查失败: worker=%s depth=%s dyn=%s stage=%s error=%s",
+                    worker_id,
+                    depth,
+                    _short_dyn_id(dyn_id),
+                    _scan_exception_stage(exc),
+                    exc,
+                    exc_info=True,
+                )
+            finally:
+                self.scan_pending_ids.discard(dyn_id)
+                self.scan_latest_items.pop(dyn_id, None)
+                self.scan_queue.task_done()
+
+            if (
+                probed
+                and self.request_delay > 0
+                and self.scan_resume_event.is_set()
+                and not self.scan_queue.empty()
+            ):
+                await asyncio.sleep(self.request_delay)
+
+    def _register_scan_risk(self, exc: Exception) -> None:
+        if self.scan_risk_error is None:
+            self.scan_risk_error = exc
+        self.scan_resume_event.clear()
+
+    def _complete_scan_item(
+        self,
+        batch_id: int,
+        depth: int,
+        event_count: int,
+        new_count: int,
+        failed: bool,
+    ) -> None:
+        batch = self.scan_batches.get(batch_id)
+        if batch is None:
+            return
+        batch.pending_count -= 1
+        batch.candidate_event_count += event_count
+        batch.new_event_count += new_count
+        if failed:
+            batch.failed_count += 1
+        if new_count > 0:
+            batch.deepest_new_depth = max(batch.deepest_new_depth or depth, depth)
+        if batch.pending_count > 0:
+            return
+
+        if batch.new_event_count > 0 and batch.deepest_new_depth is not None:
+            self._record_dynamic_hit(
+                batch.dynamics,
+                batch.deepest_new_depth,
+                was_active=batch.was_active,
+            )
+        elapsed = time.monotonic() - batch.started_at
+        logger.info(
+            "【第 %s 轮深查】结束 | mode=%s | 入队=%s | 候选活动=%s | 新活动=%s | 失败=%s | 耗时=%.1fs | 队列=%s",
+            batch.check_number,
+            batch.mode,
+            batch.enqueued_count,
+            batch.candidate_event_count,
+            batch.new_event_count,
+            batch.failed_count,
+            elapsed,
+            self.scan_queue.qsize(),
+        )
+        self.scan_batches.pop(batch_id, None)
 
     def _dynamic_active(self, now: float) -> bool:
         if self.dynamic_active_last_hit_at <= 0:
@@ -515,12 +747,10 @@ class TopicUserMonitor:
                     return
 
                 try:
-                    events = await self._scan_dynamic(index, total, dyn_item, worker_id)
-                    new_count = 0
-                    for event in events:
-                        if await self._handle_event(event):
-                            new_count += 1
-                    results.append((index, len(events), new_count))
+                    event_count, new_count, probed = await self._scan_dynamic(index, total, dyn_item, worker_id)
+                    results.append((index, event_count, new_count))
+                    if probed and not queue.empty() and self.request_delay > 0:
+                        await asyncio.sleep(self.request_delay)
                 except ResponseCodeException as exc:
                     stop_event.set()
                     risk_errors.append(exc)
@@ -577,12 +807,18 @@ class TopicUserMonitor:
         deepest_new_depth = max((item[0] for item in results if item[2] > 0), default=None)
         return candidate_count, new_count, deepest_new_depth
 
-    async def _scan_dynamic(self, depth: int, total: int, dyn_item: dict[str, Any], worker_id: int) -> list[dict[str, Any]]:
+    async def _scan_dynamic(
+        self,
+        depth: int,
+        total: int,
+        dyn_item: dict[str, Any],
+        worker_id: int,
+    ) -> tuple[int, int, bool]:
         context = extract_dynamic_context(dyn_item)
         dyn_id = context["dynamic_id"]
         if not dyn_id:
             logger.info("跳过缺少动态 ID 的候选项: depth=%s batch=%s", depth, total)
-            return []
+            return 0, 0, False
 
         logger.debug(
             "检查动态 depth=%s batch=%s | worker=%s | dyn=%s | author=%s(%s) | pub=%s | stat=%s | text=%s",
@@ -597,9 +833,15 @@ class TopicUserMonitor:
             _clip(context["text"], 80),
         )
 
-        events = self._build_publish_events(context)
+        event_count, new_count = await self._handle_discovered_events(self._build_publish_events(context))
+        reaction_probe = self.max_reaction_pages > 0 and (
+            _count_positive(context["stat_like"]) or _count_positive(context["stat_forward"])
+        )
+        comment_probe = self.max_comment_pages > 0 and _count_positive(context["stat_comment"])
+        probed = False
 
-        if self.max_reaction_pages > 0 and (_count_positive(context["stat_like"]) or _count_positive(context["stat_forward"])):
+        if reaction_probe:
+            probed = True
             credential, cred_name = self.cred_manager.get_credential()
             try:
                 reaction_events, reaction_stats = await self.client.find_target_reactions(
@@ -612,16 +854,20 @@ class TopicUserMonitor:
                 )
             except Exception as exc:
                 _tag_scan_exception(exc, "reaction")
+                _tag_scan_progress(exc, event_count, new_count, probed)
                 raise
             logger.debug("互动检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), reaction_stats)
-            await asyncio.sleep(self.request_delay)
-
-            for reaction_event in reaction_events:
-                events.append(self._build_reaction_event(context, reaction_event))
+            reaction_candidates = [self._build_reaction_event(context, event) for event in reaction_events]
+            reaction_count, reaction_new_count = await self._handle_discovered_events(reaction_candidates)
+            event_count += reaction_count
+            new_count += reaction_new_count
+            if comment_probe and self.request_delay > 0:
+                await asyncio.sleep(self.request_delay)
         else:
             logger.debug("跳过互动检查: dyn=%s like=%s forward=%s", _short_dyn_id(dyn_id), context["stat_like"], context["stat_forward"])
 
-        if self.max_comment_pages > 0 and _count_positive(context["stat_comment"]):
+        if comment_probe:
+            probed = True
             credential, cred_name = self.cred_manager.get_credential()
             try:
                 comment_events, comment_stats = await self.client.find_target_comments(
@@ -636,18 +882,26 @@ class TopicUserMonitor:
                 )
             except Exception as exc:
                 _tag_scan_exception(exc, "comment")
+                _tag_scan_progress(exc, event_count, new_count, probed)
                 raise
             logger.debug("评论检查统计: dyn=%s stats=%s", _short_dyn_id(dyn_id), comment_stats)
-            await asyncio.sleep(self.request_delay)
-
-            for comment_event in comment_events:
-                events.append(self._build_comment_event(context, comment_event))
+            comment_candidates = [self._build_comment_event(context, event) for event in comment_events]
+            comment_count, comment_new_count = await self._handle_discovered_events(comment_candidates)
+            event_count += comment_count
+            new_count += comment_new_count
         else:
             logger.debug("跳过评论检查: dyn=%s comment=%s", _short_dyn_id(dyn_id), context["stat_comment"])
 
-        if events:
-            logger.info("动态命中目标活动候选: dyn=%s count=%s", _short_dyn_id(dyn_id), len(events))
-        return events
+        if event_count:
+            logger.info("动态命中目标活动候选: dyn=%s count=%s", _short_dyn_id(dyn_id), event_count)
+        return event_count, new_count, probed
+
+    async def _handle_discovered_events(self, events: list[dict[str, Any]]) -> tuple[int, int]:
+        new_count = 0
+        for event in events:
+            if await self._handle_event(event):
+                new_count += 1
+        return len(events), new_count
 
     def _build_publish_events(self, context: dict[str, Any]) -> list[dict[str, Any]]:
         author_mid = str(context["author_mid"])
@@ -983,7 +1237,7 @@ class TopicUserMonitor:
         logger.info("B站话题用户活动监控启动")
         logger.info("话题 ID: %s", self.topic_id)
         logger.info("目标用户 UID: %s", self.target_uids)
-        logger.info("检查间隔: %s 秒 | 请求延迟: %s 秒", self.check_interval, self.request_delay)
+        logger.info("目标话题轮询周期: %s 秒 | 请求延迟: %s 秒", self.check_interval, self.request_delay)
         logger.info(
             "滑动动态窗口: hot=%s patrol=%s overlap=%s active=%s overlap=%s sentinel=%s/%ss max_age=%.0fh fetch_max=%s",
             self.dynamic_hot_size,
@@ -997,8 +1251,9 @@ class TopicUserMonitor:
             self.dynamic_feed_limit_max,
         )
         logger.info(
-            "动态深查 worker: %s | active_timeout=%.0fmin | 互动页预算: %s | 评论页预算: %s | 子评论页预算: %s",
+            "持续动态深查 worker: %s | patrol_deadline=%.0fs | active_timeout=%.0fmin | 互动页预算: %s | 评论页预算: %s | 子评论页预算: %s",
             self.check_workers,
+            self.dynamic_patrol_deadline_seconds,
             self.dynamic_active_timeout_seconds / 60,
             self.max_reaction_pages,
             self.max_comment_pages,
@@ -1331,6 +1586,23 @@ def _tag_scan_exception(exc: BaseException, stage: str) -> None:
         setattr(exc, "scan_stage", stage)
     except Exception:
         return
+
+
+def _tag_scan_progress(exc: BaseException, event_count: int, new_count: int, probed: bool) -> None:
+    try:
+        setattr(exc, "scan_event_count", event_count)
+        setattr(exc, "scan_new_count", new_count)
+        setattr(exc, "scan_probed", probed)
+    except Exception:
+        return
+
+
+def _scan_exception_progress(exc: BaseException) -> tuple[int, int, bool]:
+    return (
+        int(getattr(exc, "scan_event_count", 0)),
+        int(getattr(exc, "scan_new_count", 0)),
+        bool(getattr(exc, "scan_probed", False)),
+    )
 
 
 def _scan_exception_stage(exc: BaseException) -> str:
