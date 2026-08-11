@@ -433,11 +433,15 @@ class TopicUserMonitor:
                 self.scan_last_completed_at[dyn_id] = time.monotonic()
                 self._complete_scan_item(batch_id, depth, event_count, new_count, failed=False)
             except ResponseCodeException as exc:
-                self._register_scan_risk(exc)
+                risk_error = self._register_scan_risk(exc)
+                if not risk_error:
+                    self.scan_last_completed_at[dyn_id] = time.monotonic()
                 event_count, new_count, probed = _scan_exception_progress(exc)
                 self._complete_scan_item(batch_id, depth, event_count, new_count, failed=True)
-                logger.error(
-                    "持续深查触发 API 错误: worker=%s depth=%s dyn=%s stage=%s error=%s",
+                log = logger.error if risk_error else logger.warning
+                log(
+                    "%s: worker=%s depth=%s dyn=%s stage=%s error=%s",
+                    "持续深查触发风险 API 错误" if risk_error else "持续深查 API 错误，跳过当前动态",
                     worker_id,
                     depth,
                     _short_dyn_id(dyn_id),
@@ -477,10 +481,13 @@ class TopicUserMonitor:
             ):
                 await asyncio.sleep(self.request_delay)
 
-    def _register_scan_risk(self, exc: Exception) -> None:
+    def _register_scan_risk(self, exc: Exception) -> bool:
+        if not _is_risk_exception(exc):
+            return False
         if self.scan_risk_error is None:
             self.scan_risk_error = exc
         self.scan_resume_event.clear()
+        return True
 
     def _complete_scan_item(
         self,

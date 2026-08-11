@@ -425,6 +425,79 @@ def test_continuous_worker_skips_request_delay_after_final_task(monkeypatch) -> 
     assert sleeps == []
 
 
+def test_non_risk_response_error_only_fails_current_dynamic() -> None:
+    module = load_monitor_module()
+
+    async def run() -> None:
+        monitor = make_continuous_queue_monitor(module)
+        monitor.scan_resume_event = asyncio.Event()
+        monitor.scan_resume_event.set()
+        monitor.scan_risk_error = None
+        monitor.request_delay = 0
+        processed = []
+
+        async def scan_dynamic(depth, total, dyn_item, worker_id):
+            dyn_id = dyn_item["id_str"]
+            processed.append(dyn_id)
+            if dyn_id == "bad":
+                raise module.ResponseCodeException(4101128, "请求数据发生错误")
+            return 0, 0, False
+
+        monitor._scan_dynamic = scan_dynamic
+        items = [{"id_str": "bad"}, {"id_str": "good"}]
+        monitor._enqueue_scan_candidates(
+            list(enumerate(items, start=1)),
+            items,
+            mode="normal",
+            was_active=False,
+        )
+        worker = asyncio.create_task(monitor._continuous_scan_worker(1))
+        await asyncio.wait_for(monitor.scan_queue.join(), timeout=1)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+        assert processed == ["bad", "good"]
+        assert monitor.scan_risk_error is None
+        assert monitor.scan_resume_event.is_set()
+        assert set(monitor.scan_last_completed_at) == {"bad", "good"}
+        assert monitor.scan_batches == {}
+
+    asyncio.run(run())
+
+
+def test_risk_response_error_still_pauses_continuous_queue() -> None:
+    module = load_monitor_module()
+
+    async def run() -> None:
+        monitor = make_continuous_queue_monitor(module)
+        monitor.scan_resume_event = asyncio.Event()
+        monitor.scan_resume_event.set()
+        monitor.scan_risk_error = None
+        monitor.request_delay = 0
+
+        async def scan_dynamic(depth, total, dyn_item, worker_id):
+            raise module.ResponseCodeException(-352, "captcha risk control")
+
+        monitor._scan_dynamic = scan_dynamic
+        item = {"id_str": "risk"}
+        monitor._enqueue_scan_candidates(
+            [(1, item)],
+            [item],
+            mode="normal",
+            was_active=False,
+        )
+        worker = asyncio.create_task(monitor._continuous_scan_worker(1))
+        await asyncio.wait_for(monitor.scan_queue.join(), timeout=1)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+        assert isinstance(monitor.scan_risk_error, module.ResponseCodeException)
+        assert not monitor.scan_resume_event.is_set()
+        assert "risk" not in monitor.scan_last_completed_at
+
+    asyncio.run(run())
+
+
 def test_round_interval_is_measured_from_round_start(monkeypatch) -> None:
     module = load_monitor_module()
     monitor = module.TopicUserMonitor.__new__(module.TopicUserMonitor)
